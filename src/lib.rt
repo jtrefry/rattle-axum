@@ -8,6 +8,7 @@
 
 #![dialect(Rust)]
 
+mod bearer;
 mod extract;
 mod handler;
 mod path;
@@ -17,6 +18,7 @@ mod response;
 mod router;
 mod serve;
 
+pub use bearer::{bearer_token, path_protected, token_allowed};
 pub use extract::{Json, Path, Query, State};
 pub use handler::{
     Handler, WithJson, WithPath, WithQuery, WithState, WithStateJson, WithStatePath,

@@ -19,6 +19,8 @@ struct Route<S> {
 pub struct Router<S = ()> {
     routes: Vec<Route<S>>,
     state: S,
+    bearer_keys: Vec<String>,
+    protected_prefixes: Vec<String>,
 }
 
 impl Router<()> {
@@ -27,6 +29,8 @@ impl Router<()> {
         Router {
             routes: Vec::new(),
             state: (),
+            bearer_keys: Vec::new(),
+            protected_prefixes: Vec::new(),
         }
     }
 }
@@ -88,9 +92,27 @@ impl<S> Router<S> {
         self
     }
 
+    /// Require a Bearer key for `prefix` and its child paths.
+    /// An empty key list rejects every request under that prefix.
+    pub fn require_bearer(mut self, prefix: &str, keys: Vec<String>) -> Router<S> {
+        self.protected_prefixes.push(prefix.to_string());
+        self.bearer_keys = keys;
+        self
+    }
+
     /// Dispatch `request` to a matching route.
     pub fn call(&self, request: &Request) -> Response {
         let path = request.uri().path();
+        if self
+            .protected_prefixes
+            .iter()
+            .any(|prefix| crate::bearer::path_protected(path, prefix))
+        {
+            match crate::bearer::bearer_token(request) {
+                Some(token) if crate::bearer::token_allowed(token, &self.bearer_keys) => {}
+                _ => return error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
+            }
+        }
         let mut path_matched = false;
         for route in &self.routes {
             if let Some(params) = match_path(&route.path, path) {
@@ -123,6 +145,8 @@ impl Router<()> {
         Router {
             routes: Vec::new(),
             state,
+            bearer_keys: Vec::new(),
+            protected_prefixes: Vec::new(),
         }
     }
 }
@@ -172,6 +196,28 @@ mod tests {
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         let body = String::from_utf8(response.body().to_vec()).unwrap();
         assert!(body.contains("method not allowed"));
+    }
+
+    #[test]
+    fn protected_prefix_requires_a_bearer_key() {
+        let router = Router::new()
+            .get("/health", health)
+            .get("/notes/{id}", health)
+            .require_bearer("/notes", vec!["secret".to_string()]);
+        let open = router.call(&request(Method::Get, "/health"));
+        assert_eq!(open.status(), StatusCode::OK);
+        let denied = router.call(&request(Method::Get, "/notes/n1"));
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Bearer secret").unwrap();
+        let allowed = Request::new(
+            Method::Get,
+            Uri::parse("/notes/n1").unwrap(),
+            Version::Http11,
+            headers,
+            Vec::new(),
+        );
+        assert_eq!(router.call(&allowed).status(), StatusCode::OK);
     }
 
     #[test]
