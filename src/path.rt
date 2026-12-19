@@ -1,0 +1,45 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Match a route pattern against a request path.
+
+use crate::extract::Params;
+
+/// Match `pattern` against `path`. `{name}` captures one segment.
+pub fn match_path(pattern: &str, path: &str) -> Option<Params> {
+    let pattern_parts: Vec<&str> = split_path(pattern);
+    let path_parts: Vec<&str> = split_path(path);
+    if pattern_parts.len() != path_parts.len() {
+        return None;
+    }
+    let mut params = Params::new();
+    for (pattern_part, path_part) in pattern_parts.iter().zip(path_parts.iter()) {
+        if pattern_part.starts_with('{') && pattern_part.ends_with('}') && pattern_part.len() > 2 {
+            let name = &pattern_part[1..pattern_part.len() - 1];
+            params.push((name.to_string(), (*path_part).to_string()));
+        } else if pattern_part != path_part {
+            return None;
+        }
+    }
+    Some(params)
+}
+
+fn split_path(path: &str) -> Vec<&str> {
+    path.trim_matches('/')
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_literal_and_capture() {
+        assert_eq!(match_path("/health", "/health").unwrap(), Vec::new());
+        let params = match_path("/hello/{name}", "/hello/ada").unwrap();
+        assert_eq!(params, vec![("name".to_string(), "ada".to_string())]);
+        assert!(match_path("/hello/{name}", "/hello").is_none());
+    }
+}

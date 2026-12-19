@@ -6,34 +6,120 @@
 use std::sync::Arc;
 
 use http::Request;
+use json::Value;
 
+use crate::extract::{json_from_request, path_param, Json, Params, Path, Query, State};
+use crate::query::parse_query;
 use crate::response::IntoResponse;
 
 /// Type-erased handler.
-pub trait Handler: Send + Sync {
+pub trait Handler<S>: Send + Sync {
     /// Run the handler for `request`.
-    fn call(&self, request: &Request) -> http::Response;
+    fn call(&self, request: &Request, params: &Params, state: &S) -> http::Response;
 }
 
-impl<F, R> Handler for F
+impl<S, F, R> Handler<S> for F
 where
     F: Fn() -> R + Send + Sync,
     R: IntoResponse,
 {
-    fn call(&self, _request: &Request) -> http::Response {
+    fn call(&self, _request: &Request, _params: &Params, _state: &S) -> http::Response {
         self().into_response()
     }
 }
 
+/// Handler that takes [`State`].
+pub struct WithState<F>(pub F);
+
+impl<S, F, R> Handler<S> for WithState<F>
+where
+    S: Clone,
+    F: Fn(State<S>) -> R + Send + Sync,
+    R: IntoResponse,
+{
+    fn call(&self, _request: &Request, _params: &Params, state: &S) -> http::Response {
+        (self.0)(State(state.clone())).into_response()
+    }
+}
+
+/// Handler that takes [`Json`].
+pub struct WithJson<F>(pub F);
+
+impl<S, F, R> Handler<S> for WithJson<F>
+where
+    F: Fn(Json<Value>) -> R + Send + Sync,
+    R: IntoResponse,
+{
+    fn call(&self, request: &Request, _params: &Params, _state: &S) -> http::Response {
+        match json_from_request(request) {
+            Ok(body) => (self.0)(body).into_response(),
+            Err(response) => response,
+        }
+    }
+}
+
+/// Handler that takes [`Path<String>`] from the first capture.
+pub struct WithPath<F>(pub F);
+
+impl<S, F, R> Handler<S> for WithPath<F>
+where
+    F: Fn(Path<String>) -> R + Send + Sync,
+    R: IntoResponse,
+{
+    fn call(&self, _request: &Request, params: &Params, _state: &S) -> http::Response {
+        match params.first() {
+            Some((_, value)) => (self.0)(Path(value.clone())).into_response(),
+            None => (http::StatusCode::BAD_REQUEST, "missing path parameter").into_response(),
+        }
+    }
+}
+
+/// Handler that takes [`Query`].
+pub struct WithQuery<F>(pub F);
+
+impl<S, F, R> Handler<S> for WithQuery<F>
+where
+    F: Fn(Query<Vec<(String, String)>>) -> R + Send + Sync,
+    R: IntoResponse,
+{
+    fn call(&self, request: &Request, _params: &Params, _state: &S) -> http::Response {
+        let query = parse_query(request.uri().query());
+        (self.0)(Query(query)).into_response()
+    }
+}
+
+/// Handler that takes [`State`] and [`Json`].
+pub struct WithStateJson<F>(pub F);
+
+impl<S, F, R> Handler<S> for WithStateJson<F>
+where
+    S: Clone,
+    F: Fn(State<S>, Json<Value>) -> R + Send + Sync,
+    R: IntoResponse,
+{
+    fn call(&self, request: &Request, _params: &Params, state: &S) -> http::Response {
+        match json_from_request(request) {
+            Ok(body) => (self.0)(State(state.clone()), body).into_response(),
+            Err(response) => response,
+        }
+    }
+}
+
 /// Shared handler object.
-pub type SharedHandler = Arc<dyn Handler>;
+pub type SharedHandler<S> = Arc<dyn Handler<S>>;
 
 /// Box a handler function.
-pub fn shared<H>(handler: H) -> SharedHandler
+pub fn shared<S, H>(handler: H) -> SharedHandler<S>
 where
-    H: Handler + 'static,
+    H: Handler<S> + 'static,
+    S: 'static,
 {
     Arc::new(handler)
+}
+
+/// Look up a named path capture. Used by tests and handlers.
+pub fn capture(params: &Params, name: &str) -> Option<String> {
+    path_param(params, name)
 }
 
 #[cfg(test)]
@@ -48,7 +134,7 @@ mod tests {
 
     #[test]
     fn function_handler_returns_ok() {
-        let handler = shared(health);
+        let handler = shared::<(), _>(health);
         let request = Request::new(
             Method::Get,
             Uri::parse("/health").unwrap(),
@@ -56,7 +142,7 @@ mod tests {
             HeaderMap::new(),
             Vec::new(),
         );
-        let response = handler.call(&request);
+        let response = handler.call(&request, &Vec::new(), &());
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.body(), b"ok");
         let _ = "ok".into_response();

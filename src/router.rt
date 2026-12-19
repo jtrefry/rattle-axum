@@ -6,31 +6,82 @@
 use http::{Method, Request, Response, StatusCode};
 
 use crate::handler::{shared, Handler, SharedHandler};
+use crate::path::match_path;
+use crate::response::IntoResponse;
 
-struct Route {
+struct Route<S> {
     method: Method,
     path: String,
-    handler: SharedHandler,
+    handler: SharedHandler<S>,
 }
 
 /// Axum-shaped router.
-pub struct Router {
-    routes: Vec<Route>,
+pub struct Router<S = ()> {
+    routes: Vec<Route<S>>,
+    state: S,
 }
 
-impl Router {
+impl Router<()> {
     /// Empty router.
-    pub fn new() -> Router {
-        Router { routes: Vec::new() }
+    pub fn new() -> Router<()> {
+        Router {
+            routes: Vec::new(),
+            state: (),
+        }
+    }
+}
+
+impl<S> Router<S> {
+    /// Replace the shared state. Add routes on a router that already has the
+    /// state type, such as [`Router::from_state`].
+    pub fn with_state(mut self, state: S) -> Router<S> {
+        self.state = state;
+        self
     }
 
     /// Add a GET route.
-    pub fn get<H>(mut self, path: &str, handler: H) -> Router
+    pub fn get<H>(self, path: &str, handler: H) -> Router<S>
     where
-        H: Handler + 'static,
+        H: Handler<S> + 'static,
+        S: 'static,
+    {
+        self.add(Method::Get, path, handler)
+    }
+
+    /// Add a POST route.
+    pub fn post<H>(self, path: &str, handler: H) -> Router<S>
+    where
+        H: Handler<S> + 'static,
+        S: 'static,
+    {
+        self.add(Method::Post, path, handler)
+    }
+
+    /// Add a PUT route.
+    pub fn put<H>(self, path: &str, handler: H) -> Router<S>
+    where
+        H: Handler<S> + 'static,
+        S: 'static,
+    {
+        self.add(Method::Put, path, handler)
+    }
+
+    /// Add a DELETE route.
+    pub fn delete<H>(self, path: &str, handler: H) -> Router<S>
+    where
+        H: Handler<S> + 'static,
+        S: 'static,
+    {
+        self.add(Method::Delete, path, handler)
+    }
+
+    fn add<H>(mut self, method: Method, path: &str, handler: H) -> Router<S>
+    where
+        H: Handler<S> + 'static,
+        S: 'static,
     {
         self.routes.push(Route {
-            method: Method::Get,
+            method,
             path: path.to_string(),
             handler: shared(handler),
         });
@@ -42,10 +93,10 @@ impl Router {
         let path = request.uri().path();
         let mut path_matched = false;
         for route in &self.routes {
-            if route.path == path {
+            if let Some(params) = match_path(&route.path, path) {
                 path_matched = true;
                 if route.method == *request.method() {
-                    return route.handler.call(request);
+                    return route.handler.call(request, &params, &self.state);
                 }
             }
         }
@@ -57,17 +108,30 @@ impl Router {
     }
 }
 
-impl Default for Router {
-    fn default() -> Router {
+impl Default for Router<()> {
+    fn default() -> Router<()> {
         Router::new()
     }
 }
 
-use crate::IntoResponse;
+/// Finish a router by attaching state. Routes added before this call stay on
+/// the old router, so add routes on the value `with_state` returns, or use
+/// [`Router::route_with_state`].
+impl Router<()> {
+    /// Build a router that already holds `state`.
+    pub fn from_state<S>(state: S) -> Router<S> {
+        Router {
+            routes: Vec::new(),
+            state,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extract::{Path, Query, State};
+    use crate::handler::{WithPath, WithQuery, WithState};
     use http::{HeaderMap, Uri, Version};
 
     fn health() -> &'static str {
@@ -104,5 +168,37 @@ mod tests {
         let router = Router::new().get("/health", health);
         let response = router.call(&request(Method::Post, "/health"));
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn path_query_and_state_extract() {
+        fn hello(Path(name): Path<String>) -> String {
+            format!("hello {name}")
+        }
+        fn search(Query(pairs): Query<Vec<(String, String)>>) -> String {
+            pairs
+                .iter()
+                .find(|(key, _)| key == "q")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_default()
+        }
+        fn greet(State(prefix): State<String>) -> String {
+            prefix
+        }
+
+        let router = Router::from_state("hi".to_string())
+            .get("/hello/{name}", WithPath(hello))
+            .get("/search", WithQuery(search))
+            .get("/greet", WithState(greet));
+
+        assert_eq!(
+            router.call(&request(Method::Get, "/hello/ada")).body(),
+            b"hello ada"
+        );
+        assert_eq!(
+            router.call(&request(Method::Get, "/search?q=rattle")).body(),
+            b"rattle"
+        );
+        assert_eq!(router.call(&request(Method::Get, "/greet")).body(), b"hi");
     }
 }

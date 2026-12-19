@@ -14,3 +14,9 @@ local_path_override(
     module_name = "rattle_http",
     path = "../rattle-http",
 )
+
+bazel_dep(name = "rattle_json")
+local_path_override(
+    module_name = "rattle_json",
+    path = "../rattle-json",
+)

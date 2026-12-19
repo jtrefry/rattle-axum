@@ -1,0 +1,63 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Extractors that pull typed data from a request.
+
+use http::{Request, Response, StatusCode};
+use json::Value;
+
+use crate::response::IntoResponse;
+
+/// Shared application state.
+#[derive(Clone, Debug)]
+pub struct State<S>(pub S);
+
+/// Path captures, as a single string or a list of pairs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Path<T>(pub T);
+
+/// Query pairs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query<T>(pub T);
+
+/// JSON body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Json<T>(pub T);
+
+/// Values captured from the path pattern.
+pub type Params = Vec<(String, String)>;
+
+/// Parse a JSON request body.
+pub fn json_from_request(request: &Request) -> Result<Json<Value>, Response> {
+    match json::from_slice(request.body()) {
+        Ok(value) => Ok(Json(value)),
+        Err(_) => Err((StatusCode::BAD_REQUEST, "invalid JSON").into_response()),
+    }
+}
+
+/// Read one path capture by name.
+pub fn path_param(params: &Params, name: &str) -> Option<String> {
+    params
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, Method, Uri, Version};
+
+    #[test]
+    fn json_extractor_reads_an_object() {
+        let request = Request::new(
+            Method::Post,
+            Uri::parse("/echo").unwrap(),
+            Version::Http11,
+            HeaderMap::new(),
+            br#"{"msg":"hi"}"#.to_vec(),
+        );
+        let Json(value) = json_from_request(&request).unwrap();
+        assert_eq!(value.get("msg").and_then(Value::as_str), Some("hi"));
+    }
+}

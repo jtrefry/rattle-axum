@@ -8,6 +8,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "@rattle_http//:http",
+        "@rattle_json//:json",
     ],
 )
 
@@ -23,5 +24,6 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "@rattle_http//:http",
+        "@rattle_json//:json",
     ],
 )

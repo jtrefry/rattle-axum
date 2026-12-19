@@ -14,18 +14,24 @@ use http::{read_request, write_response, Error, Limits, Response, StatusCode};
 use crate::router::Router;
 
 /// Serve `router` on `listener` until the process ends.
-pub fn serve(listener: TcpListener, router: Router) -> std::io::Result<()> {
+pub fn serve<S>(listener: TcpListener, router: Router<S>) -> std::io::Result<()>
+where
+    S: Send + Sync + 'static,
+{
     serve_until(listener, router, Arc::new(AtomicBool::new(false)))
 }
 
 /// Serve until `stop` is true. The accept loop checks the flag after each
 /// connection attempt timeout is unavailable, so tests shut down by connecting
 /// once more after setting the flag.
-pub fn serve_until(
+pub fn serve_until<S>(
     listener: TcpListener,
-    router: Router,
+    router: Router<S>,
     stop: Arc<AtomicBool>,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: Send + Sync + 'static,
+{
     listener.set_nonblocking(false)?;
     let router = Arc::new(router);
     let limits = Limits::new();
@@ -42,11 +48,14 @@ pub fn serve_until(
     Ok(())
 }
 
-fn handle_connection(
+fn handle_connection<S>(
     stream: TcpStream,
-    router: Arc<Router>,
+    router: Arc<Router<S>>,
     limits: Limits,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+where
+    S: Send + Sync + 'static,
+{
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     loop {
