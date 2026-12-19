@@ -66,9 +66,8 @@ where
     )
 }
 
-/// Serve until `stop` is true. The accept loop checks the flag after each
-/// connection attempt timeout is unavailable, so tests shut down by connecting
-/// once more after setting the flag.
+/// Serve until `stop` is true. The accept loop polls the flag between
+/// connection attempts.
 pub fn serve_until<S>(
     listener: TcpListener,
     router: Router<S>,
@@ -90,17 +89,24 @@ pub fn serve_until_with<S>(
 where
     S: Send + Sync + 'static,
 {
-    listener.set_nonblocking(false)?;
+    listener.set_nonblocking(true)?;
     let router = Arc::new(router);
     while !stop.load(Ordering::SeqCst) {
-        let (stream, _) = listener.accept()?;
-        if stop.load(Ordering::SeqCst) {
-            break;
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let router = Arc::clone(&router);
+                thread::spawn(move || {
+                    let _ = handle_connection(stream, router, config);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
         }
-        let router = Arc::clone(&router);
-        thread::spawn(move || {
-            let _ = handle_connection(stream, router, config);
-        });
     }
     Ok(())
 }
@@ -208,10 +214,24 @@ mod tests {
         let mut body = String::new();
         client.read_to_string(&mut body).unwrap();
         stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", port));
+        thread::sleep(Duration::from_millis(50));
         assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(body.to_ascii_lowercase().contains("x-request-id:"));
         assert!(body.ends_with("ok"));
+    }
+
+    #[test]
+    fn serve_until_stops_without_another_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let router = Router::new().get("/health", health);
+            serve_until(listener, router, stop_flag).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
     }
 
     #[test]
