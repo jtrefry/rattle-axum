@@ -4,6 +4,9 @@
 //! Convert handler return values into HTTP responses.
 
 use http::{Response, StatusCode};
+use json::Value;
+
+use crate::extract::Json;
 
 /// A value that can become an HTTP response.
 pub trait IntoResponse {
@@ -44,6 +47,19 @@ impl IntoResponse for (StatusCode, &'static str) {
         let mut response = Response::new(self.0, self.1.as_bytes());
         response.set_header("Content-Type", "text/plain; charset=utf-8");
         response
+    }
+}
+
+impl IntoResponse for Json<Value> {
+    fn into_response(self) -> Response {
+        match json::to_vec(&self.0) {
+            Ok(body) => {
+                let mut response = Response::new(StatusCode::OK, body);
+                response.set_header("Content-Type", "application/json");
+                response
+            }
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     }
 }
 

@@ -4,7 +4,7 @@ Axum-shaped HTTP routing and `serve` for [Rattle](https://github.com/anthropics/
 
 This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). That app is the guide for goals, architecture, and coding patterns.
 
-The public names follow the Rust [`axum`](https://docs.rs/axum) crate. This first slice covers `Router`, `get`, handlers, `IntoResponse`, and `serve`. JSON extractors and `State` land with later Tiny API goals.
+The public names follow the Rust [`axum`](https://docs.rs/axum) crate. This slice covers `Router`, `get`/`post`/`put`/`delete`, handlers, `Path`, `Query`, `Json`, `State`, `IntoResponse`, and `serve`.
 
 ## Clone
 
@@ -13,11 +13,12 @@ Develop on x86-64 Linux. Sibling clones under one parent folder are the local Ba
 ```
 git clone https://github.com/anthropics/rattle.git
 git clone https://github.com/jtrefry/rattle-http.git
+git clone https://github.com/jtrefry/rattle-json.git
 git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-On the VM those folders live under `/home/j`. `MODULE.bazel` points `rattle` at `../rattle/rattle` and `rattle_http` at `../rattle-http`.
+On the VM those folders live under `/home/j`. `MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_http` at `../rattle-http`, and `rattle_json` at `../rattle-json`.
 
 ## Build and test
 
