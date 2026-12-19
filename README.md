@@ -2,9 +2,26 @@
 
 Axum-shaped HTTP routing and `serve` for [Rattle](https://github.com/anthropics/rattle).
 
-This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). That app is the guide for goals, architecture, and coding patterns.
+This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). Goals, architecture, and coding patterns live in that repository:
 
-The public names follow the Rust [`axum`](https://docs.rs/axum) crate. This slice covers `Router`, `get`/`post`/`put`/`delete`, handlers, `Path`, `Query`, `Json`, `State`, `IntoResponse`, and `serve`.
+- [Architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md)
+- [Coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md)
+- [Library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md)
+
+The public names follow the Rust [`axum`](https://docs.rs/axum) crate.
+
+## Public API
+
+This slice covers:
+
+- `Router`, with `get`, `post`, `put`, `delete`, `from_state`, and `with_state`
+- Handlers as functions that return a type that becomes a response
+- Extractors `Path`, `Query`, `Json`, and `State`
+- Handler wrappers `WithPath`, `WithQuery`, `WithJson`, `WithState`, and `WithStateJson`
+- `IntoResponse` for text, JSON, status codes, and `Response`
+- `serve` and `serve_until`
+
+Build a `Router`, attach routes, share state with `State`, and start the server with `serve`. This crate re-exports `http` and `json`.
 
 ## Clone
 
