@@ -1,0 +1,27 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "axum",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_http//:http",
+    ],
+)
+
+rattle_test(
+    name = "axum_test",
+    size = "small",
+    crate = ":axum",
+)
+
+rattle_library(
+    name = "axum_unproved",
+    proved = False,
+    deps = [
+        "@rattle//library/std",
+        "@rattle_http//:http",
+    ],
+)

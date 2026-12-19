@@ -1,0 +1,20 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Axum-shaped router, handlers, responses, and `serve`.
+//!
+//! Build a [`Router`], attach routes with [`Router::get`], and start the
+//! server with [`serve`].
+
+#![dialect(Rust)]
+
+mod handler;
+mod response;
+mod router;
+mod serve;
+
+pub use handler::Handler;
+pub use http;
+pub use response::IntoResponse;
+pub use router::Router;
+pub use serve::{serve, serve_until};

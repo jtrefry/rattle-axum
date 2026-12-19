@@ -1,0 +1,16 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+module(name = "rattle_axum")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+bazel_dep(name = "rattle_http")
+local_path_override(
+    module_name = "rattle_http",
+    path = "../rattle-http",
+)

@@ -1,0 +1,108 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Route table and request dispatch.
+
+use http::{Method, Request, Response, StatusCode};
+
+use crate::handler::{shared, Handler, SharedHandler};
+
+struct Route {
+    method: Method,
+    path: String,
+    handler: SharedHandler,
+}
+
+/// Axum-shaped router.
+pub struct Router {
+    routes: Vec<Route>,
+}
+
+impl Router {
+    /// Empty router.
+    pub fn new() -> Router {
+        Router { routes: Vec::new() }
+    }
+
+    /// Add a GET route.
+    pub fn get<H>(mut self, path: &str, handler: H) -> Router
+    where
+        H: Handler + 'static,
+    {
+        self.routes.push(Route {
+            method: Method::Get,
+            path: path.to_string(),
+            handler: shared(handler),
+        });
+        self
+    }
+
+    /// Dispatch `request` to a matching route.
+    pub fn call(&self, request: &Request) -> Response {
+        let path = request.uri().path();
+        let mut path_matched = false;
+        for route in &self.routes {
+            if route.path == path {
+                path_matched = true;
+                if route.method == *request.method() {
+                    return route.handler.call(request);
+                }
+            }
+        }
+        if path_matched {
+            StatusCode::METHOD_NOT_ALLOWED.into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }
+}
+
+impl Default for Router {
+    fn default() -> Router {
+        Router::new()
+    }
+}
+
+use crate::IntoResponse;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, Uri, Version};
+
+    fn health() -> &'static str {
+        "ok"
+    }
+
+    fn request(method: Method, path: &str) -> Request {
+        Request::new(
+            method,
+            Uri::parse(path).unwrap(),
+            Version::Http11,
+            HeaderMap::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn get_health_returns_ok() {
+        let router = Router::new().get("/health", health);
+        let response = router.call(&request(Method::Get, "/health"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), b"ok");
+    }
+
+    #[test]
+    fn unknown_path_is_not_found() {
+        let router = Router::new().get("/health", health);
+        let response = router.call(&request(Method::Get, "/missing"));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn wrong_method_is_not_allowed() {
+        let router = Router::new().get("/health", health);
+        let response = router.call(&request(Method::Post, "/health"));
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+}

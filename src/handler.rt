@@ -1,0 +1,64 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Handler functions stored on the router.
+
+use std::sync::Arc;
+
+use http::Request;
+
+use crate::response::IntoResponse;
+
+/// Type-erased handler.
+pub trait Handler: Send + Sync {
+    /// Run the handler for `request`.
+    fn call(&self, request: &Request) -> http::Response;
+}
+
+impl<F, R> Handler for F
+where
+    F: Fn() -> R + Send + Sync,
+    R: IntoResponse,
+{
+    fn call(&self, _request: &Request) -> http::Response {
+        self().into_response()
+    }
+}
+
+/// Shared handler object.
+pub type SharedHandler = Arc<dyn Handler>;
+
+/// Box a handler function.
+pub fn shared<H>(handler: H) -> SharedHandler
+where
+    H: Handler + 'static,
+{
+    Arc::new(handler)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IntoResponse;
+    use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
+
+    fn health() -> &'static str {
+        "ok"
+    }
+
+    #[test]
+    fn function_handler_returns_ok() {
+        let handler = shared(health);
+        let request = Request::new(
+            Method::Get,
+            Uri::parse("/health").unwrap(),
+            Version::Http11,
+            HeaderMap::new(),
+            Vec::new(),
+        );
+        let response = handler.call(&request);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body(), b"ok");
+        let _ = "ok".into_response();
+    }
+}

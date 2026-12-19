@@ -1,0 +1,121 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Accept connections and serve a router.
+
+use std::io::BufReader;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use http::{read_request, write_response, Error, Limits, Response, StatusCode};
+
+use crate::router::Router;
+
+/// Serve `router` on `listener` until the process ends.
+pub fn serve(listener: TcpListener, router: Router) -> std::io::Result<()> {
+    serve_until(listener, router, Arc::new(AtomicBool::new(false)))
+}
+
+/// Serve until `stop` is true. The accept loop checks the flag after each
+/// connection attempt timeout is unavailable, so tests shut down by connecting
+/// once more after setting the flag.
+pub fn serve_until(
+    listener: TcpListener,
+    router: Router,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    listener.set_nonblocking(false)?;
+    let router = Arc::new(router);
+    let limits = Limits::new();
+    while !stop.load(Ordering::SeqCst) {
+        let (stream, _) = listener.accept()?;
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let router = Arc::clone(&router);
+        thread::spawn(move || {
+            let _ = handle_connection(stream, router, limits);
+        });
+    }
+    Ok(())
+}
+
+fn handle_connection(
+    stream: TcpStream,
+    router: Arc<Router>,
+    limits: Limits,
+) -> Result<(), Error> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut writer = stream;
+    loop {
+        match read_request(&mut reader, &limits) {
+            Ok(request) => {
+                let keep_alive = request.keep_alive();
+                let mut response = router.call(&request);
+                set_connection_header(&mut response, keep_alive);
+                write_response(&mut writer, &response)?;
+                if !keep_alive {
+                    break;
+                }
+            }
+            Err(error) => {
+                let response = error_response(&error);
+                let _ = write_response(&mut writer, &response);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_connection_header(response: &mut Response, keep_alive: bool) {
+    if keep_alive {
+        response.set_header("Connection", "keep-alive");
+    } else {
+        response.set_header("Connection", "close");
+    }
+}
+
+fn error_response(error: &Error) -> Response {
+    let status = StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut response = Response::new(status, error.to_string());
+    response.set_header("Content-Type", "text/plain; charset=utf-8");
+    response.set_header("Connection", "close");
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    fn health() -> &'static str {
+        "ok"
+    }
+
+    #[test]
+    fn serves_health_on_a_free_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        thread::spawn(move || {
+            let router = Router::new().get("/health", health);
+            serve_until(listener, router, stop_flag).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(body.ends_with("ok"));
+    }
+}
