@@ -17,7 +17,7 @@ This slice covers:
 - `Router`, with `get`, `post`, `put`, `delete`, `from_state`, and `with_state`
 - Handlers as functions that return a type that becomes a response
 - Extractors `Path`, `Query`, `Json`, and `State`
-- Handler wrappers `WithPath`, `WithQuery`, `WithJson`, `WithState`, and `WithStateJson`
+- Handler wrappers `WithPath`, `WithQuery`, `WithJson`, `WithState`, `WithStateJson`, `WithStatePath`, and `WithStatePathJson`
 - `IntoResponse` for text, JSON, status codes, and `Response`
 - `error_response` for a JSON body of the form `{"error":"..."}`
 - `serve`, `serve_with`, `serve_until`, and `serve_until_with`
