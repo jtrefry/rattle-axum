@@ -1,0 +1,75 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Bearer token checks.
+
+use http::Request;
+
+/// Read a Bearer token from `Authorization`, if the header is well formed.
+pub fn bearer_token(request: &Request) -> Option<&str> {
+    let value = request.headers().get("authorization")?;
+    let token = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?;
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// True when `token` matches one of `keys`. An empty key list rejects every token.
+pub fn token_allowed(token: &str, keys: &[String]) -> bool {
+    keys.iter().any(|key| key == token)
+}
+
+/// True when `path` equals `prefix` or continues with `/`.
+pub fn path_protected(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, Method, Uri, Version};
+
+    fn request_with(auth: Option<&str>) -> Request {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = auth {
+            headers.insert("Authorization", value).unwrap();
+        }
+        Request::new(
+            Method::Get,
+            Uri::parse("/notes/n1").unwrap(),
+            Version::Http11,
+            headers,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn reads_a_bearer_token() {
+        let request = request_with(Some("Bearer secret"));
+        assert_eq!(bearer_token(&request), Some("secret"));
+    }
+
+    #[test]
+    fn rejects_a_missing_or_empty_token() {
+        assert_eq!(bearer_token(&request_with(None)), None);
+        assert_eq!(bearer_token(&request_with(Some("Bearer "))), None);
+        assert_eq!(bearer_token(&request_with(Some("Basic abc"))), None);
+    }
+
+    #[test]
+    fn empty_key_list_allows_nothing() {
+        assert!(!token_allowed("secret", &[]));
+        assert!(token_allowed("secret", &["secret".to_string()]));
+        assert!(!token_allowed("other", &["secret".to_string()]));
+    }
+
+    #[test]
+    fn prefix_covers_the_path_and_children() {
+        assert!(path_protected("/notes", "/notes"));
+        assert!(path_protected("/notes/n1", "/notes"));
+        assert!(!path_protected("/health", "/notes"));
+        assert!(!path_protected("/notesx", "/notes"));
+    }
+}
