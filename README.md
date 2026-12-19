@@ -22,8 +22,9 @@ This slice covers:
 - `error_response` for a JSON body of the form `{"error":"..."}`
 - `serve`, `serve_with`, `serve_until`, and `serve_until_with`
 - `ServeConfig` for header and body caps and a connection timeout
+- Request IDs on `x-request-id`, plus a request log line on stderr
 
-Build a `Router`, attach routes, share state with `State`, and start the server with `serve`. This crate re-exports `http` and `json`. Edge errors such as invalid JSON, oversized requests, timeouts, `404`, and `405` use the JSON error body.
+Build a `Router`, attach routes, share state with `State`, and start the server with `serve`. This crate re-exports `http` and `json`. Edge errors such as invalid JSON, oversized requests, timeouts, `404`, and `405` use the JSON error body. `serve` reuses a valid caller `x-request-id` or mints one, writes that header on the response, and logs method, path, status, and duration.
 
 ## Clone
 
