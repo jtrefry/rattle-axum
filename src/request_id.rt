@@ -1,0 +1,100 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Request IDs for logs and response headers.
+
+use std::fs::File;
+use std::io::Read;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use http::Request;
+
+/// Header that carries the request ID.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Use a caller-supplied ID when it is present and short, otherwise mint one.
+pub fn request_id(request: &Request) -> String {
+    match request.headers().get(REQUEST_ID_HEADER) {
+        Some(value) if valid_request_id(value) => value.to_string(),
+        _ => new_request_id(),
+    }
+}
+
+/// True when `value` is a short visible request ID.
+pub fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"')
+}
+
+/// Mint a request ID from `/dev/urandom`, or from the current time.
+pub fn new_request_id() -> String {
+    match random_id() {
+        Some(id) => id,
+        None => fallback_id(),
+    }
+}
+
+fn random_id() -> Option<String> {
+    let mut file = File::open("/dev/urandom").ok()?;
+    let mut bytes = [0u8; 8];
+    file.read_exact(&mut bytes).ok()?;
+    Some(hex(&bytes))
+}
+
+fn fallback_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{HeaderMap, Method, Uri, Version};
+
+    fn request_with(id: Option<&str>) -> Request {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = id {
+            headers.insert("X-Request-Id", value).unwrap();
+        }
+        Request::new(
+            Method::Get,
+            Uri::parse("/health").unwrap(),
+            Version::Http11,
+            headers,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn reuses_a_valid_caller_id() {
+        assert_eq!(request_id(&request_with(Some("abc-123"))), "abc-123");
+    }
+
+    #[test]
+    fn mints_an_id_when_the_header_is_missing() {
+        let id = request_id(&request_with(None));
+        assert!(valid_request_id(&id));
+    }
+
+    #[test]
+    fn rejects_an_empty_or_quoted_id() {
+        assert!(!valid_request_id(""));
+        assert!(!valid_request_id("bad\"id"));
+        let id = request_id(&request_with(Some("")));
+        assert!(valid_request_id(&id));
+    }
+}
