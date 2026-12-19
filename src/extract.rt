@@ -6,7 +6,7 @@
 use http::{Request, Response, StatusCode};
 use json::Value;
 
-use crate::response::IntoResponse;
+use crate::response::error_response;
 
 /// Shared application state.
 #[derive(Clone, Debug)]
@@ -31,7 +31,7 @@ pub type Params = Vec<(String, String)>;
 pub fn json_from_request(request: &Request) -> Result<Json<Value>, Response> {
     match json::from_slice(request.body()) {
         Ok(value) => Ok(Json(value)),
-        Err(_) => Err((StatusCode::BAD_REQUEST, "invalid JSON").into_response()),
+        Err(_) => Err(error_response(StatusCode::BAD_REQUEST, "invalid JSON")),
     }
 }
 
@@ -59,5 +59,20 @@ mod tests {
         );
         let Json(value) = json_from_request(&request).unwrap();
         assert_eq!(value.get("msg").and_then(Value::as_str), Some("hi"));
+    }
+
+    #[test]
+    fn json_extractor_rejects_bad_json() {
+        let request = Request::new(
+            Method::Post,
+            Uri::parse("/echo").unwrap(),
+            Version::Http11,
+            HeaderMap::new(),
+            b"{".to_vec(),
+        );
+        let response = json_from_request(&request).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(response.body().to_vec()).unwrap();
+        assert!(body.contains("invalid JSON"));
     }
 }

@@ -20,6 +20,6 @@ pub use extract::{Json, Path, Query, State};
 pub use handler::{Handler, WithJson, WithPath, WithQuery, WithState, WithStateJson};
 pub use http;
 pub use json;
-pub use response::IntoResponse;
+pub use response::{error_response, IntoResponse};
 pub use router::Router;
-pub use serve::{serve, serve_until};
+pub use serve::{serve, serve_until, serve_until_with, serve_with, ServeConfig};
