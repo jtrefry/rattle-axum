@@ -17,7 +17,7 @@ mod router;
 mod serve;
 
 pub use extract::{Json, Path, Query, State};
-pub use handler::Handler;
+pub use handler::{Handler, WithJson, WithPath, WithQuery, WithState, WithStateJson};
 pub use http;
 pub use json;
 pub use response::IntoResponse;
