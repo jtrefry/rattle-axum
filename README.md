@@ -19,9 +19,11 @@ This slice covers:
 - Extractors `Path`, `Query`, `Json`, and `State`
 - Handler wrappers `WithPath`, `WithQuery`, `WithJson`, `WithState`, and `WithStateJson`
 - `IntoResponse` for text, JSON, status codes, and `Response`
-- `serve` and `serve_until`
+- `error_response` for a JSON body of the form `{"error":"..."}`
+- `serve`, `serve_with`, `serve_until`, and `serve_until_with`
+- `ServeConfig` for header and body caps and a connection timeout
 
-Build a `Router`, attach routes, share state with `State`, and start the server with `serve`. This crate re-exports `http` and `json`.
+Build a `Router`, attach routes, share state with `State`, and start the server with `serve`. This crate re-exports `http` and `json`. Edge errors such as invalid JSON, oversized requests, timeouts, `404`, and `405` use the JSON error body.
 
 ## Clone
 

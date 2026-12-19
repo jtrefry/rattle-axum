@@ -10,7 +10,7 @@ use json::Value;
 
 use crate::extract::{json_from_request, path_param, Json, Params, Path, Query, State};
 use crate::query::parse_query;
-use crate::response::IntoResponse;
+use crate::response::{error_response, IntoResponse};
 
 /// Type-erased handler.
 pub trait Handler<S>: Send + Sync {
@@ -69,7 +69,7 @@ where
     fn call(&self, _request: &Request, params: &Params, _state: &S) -> http::Response {
         match params.first() {
             Some((_, value)) => (self.0)(Path(value.clone())).into_response(),
-            None => (http::StatusCode::BAD_REQUEST, "missing path parameter").into_response(),
+            None => error_response(http::StatusCode::BAD_REQUEST, "missing path parameter"),
         }
     }
 }
