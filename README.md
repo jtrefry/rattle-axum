@@ -20,7 +20,7 @@ This slice covers:
 - Handler wrappers `WithPath`, `WithQuery`, `WithJson`, `WithState`, `WithStateJson`, `WithStatePath`, and `WithStatePathJson`
 - `IntoResponse` for text, JSON, status codes, and `Response`
 - `error_response` for a JSON body of the form `{"error":"..."}`
-- `serve`, `serve_with`, `serve_until`, and `serve_until_with`
+- `serve`, `serve_with`, `serve_until`, and `serve_until_with`. `serve_until` returns after `stop` is set.
 - `ServeConfig` for header and body caps and a connection timeout
 - Request IDs on `x-request-id`, plus a request log line on stderr
 - `Router::require_bearer` for Bearer checks on a path prefix. Missing or unknown keys get `401`. An empty key list rejects every request under that prefix.
