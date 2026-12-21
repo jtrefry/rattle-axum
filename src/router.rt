@@ -5,7 +5,7 @@
 
 use http::{Method, Request, Response, StatusCode};
 
-use crate::handler::{shared, Handler, SharedHandler};
+use crate::handler::{IntoHandler, SharedHandler};
 use crate::path::match_path;
 use crate::response::error_response;
 
@@ -42,50 +42,50 @@ impl<S> Router<S> {
     }
 
     /// Add a GET route.
-    pub fn get<H>(self, path: &str, handler: H) -> Router<S>
+    pub fn get<H, T>(self, path: &str, handler: H) -> Router<S>
     where
-        H: Handler<S> + 'static,
+        H: IntoHandler<T, S>,
         S: 'static,
     {
         self.add(Method::Get, path, handler)
     }
 
     /// Add a POST route.
-    pub fn post<H>(self, path: &str, handler: H) -> Router<S>
+    pub fn post<H, T>(self, path: &str, handler: H) -> Router<S>
     where
-        H: Handler<S> + 'static,
+        H: IntoHandler<T, S>,
         S: 'static,
     {
         self.add(Method::Post, path, handler)
     }
 
     /// Add a PUT route.
-    pub fn put<H>(self, path: &str, handler: H) -> Router<S>
+    pub fn put<H, T>(self, path: &str, handler: H) -> Router<S>
     where
-        H: Handler<S> + 'static,
+        H: IntoHandler<T, S>,
         S: 'static,
     {
         self.add(Method::Put, path, handler)
     }
 
     /// Add a DELETE route.
-    pub fn delete<H>(self, path: &str, handler: H) -> Router<S>
+    pub fn delete<H, T>(self, path: &str, handler: H) -> Router<S>
     where
-        H: Handler<S> + 'static,
+        H: IntoHandler<T, S>,
         S: 'static,
     {
         self.add(Method::Delete, path, handler)
     }
 
-    fn add<H>(mut self, method: Method, path: &str, handler: H) -> Router<S>
+    fn add<H, T>(mut self, method: Method, path: &str, handler: H) -> Router<S>
     where
-        H: Handler<S> + 'static,
+        H: IntoHandler<T, S>,
         S: 'static,
     {
         self.routes.push(Route {
             method,
             path: path.to_string(),
-            handler: shared(handler),
+            handler: handler.into_handler(),
         });
         self
     }
