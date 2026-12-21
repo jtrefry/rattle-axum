@@ -35,14 +35,6 @@ pub fn json_from_request(request: &Request) -> Result<Json<Value>, Response> {
     }
 }
 
-/// Read one path capture by name.
-pub fn path_param(params: &Params, name: &str) -> Option<String> {
-    params
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

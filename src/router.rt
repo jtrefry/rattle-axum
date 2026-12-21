@@ -19,8 +19,7 @@ struct Route<S> {
 pub struct Router<S = ()> {
     routes: Vec<Route<S>>,
     state: S,
-    bearer_keys: Vec<String>,
-    protected_prefixes: Vec<String>,
+    protected: Vec<(String, Vec<String>)>,
 }
 
 impl Router<()> {
@@ -29,8 +28,7 @@ impl Router<()> {
         Router {
             routes: Vec::new(),
             state: (),
-            bearer_keys: Vec::new(),
-            protected_prefixes: Vec::new(),
+            protected: Vec::new(),
         }
     }
 }
@@ -93,31 +91,35 @@ impl<S> Router<S> {
     }
 
     /// Require a Bearer key for `prefix` and its child paths.
-    /// An empty key list rejects every request under that prefix.
+    /// Each prefix keeps its own keys. A path under several prefixes needs a
+    /// key that every one of them accepts. An empty key list rejects every
+    /// request under that prefix.
     pub fn require_bearer(mut self, prefix: &str, keys: Vec<String>) -> Router<S> {
-        self.protected_prefixes.push(prefix.to_string());
-        self.bearer_keys = keys;
+        self.protected.push((prefix.to_string(), keys));
         self
     }
 
     /// Dispatch `request` to a matching route.
     pub fn call(&self, request: &Request) -> Response {
         let path = request.uri().path();
-        if self
-            .protected_prefixes
-            .iter()
-            .any(|prefix| crate::bearer::path_protected(path, prefix))
-        {
-            match crate::bearer::bearer_token(request) {
-                Some(token) if crate::bearer::token_allowed(token, &self.bearer_keys) => {}
-                _ => return error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
+        for (prefix, keys) in &self.protected {
+            if crate::bearer::path_protected(path, prefix) {
+                match crate::bearer::bearer_token(request) {
+                    Some(token) if crate::bearer::token_allowed(token, keys) => {}
+                    _ => return error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
+                }
             }
         }
+        // HEAD runs the GET handler. `serve` drops the body when it writes.
+        let method = match request.method() {
+            Method::Head => &Method::Get,
+            other => other,
+        };
         let mut path_matched = false;
         for route in &self.routes {
             if let Some(params) = match_path(&route.path, path) {
                 path_matched = true;
-                if route.method == *request.method() {
+                if route.method == *method {
                     return route.handler.call(request, &params, &self.state);
                 }
             }
@@ -136,17 +138,13 @@ impl Default for Router<()> {
     }
 }
 
-/// Finish a router by attaching state. Routes added before this call stay on
-/// the old router, so add routes on the value `with_state` returns, or use
-/// [`Router::route_with_state`].
 impl Router<()> {
     /// Build a router that already holds `state`.
     pub fn from_state<S>(state: S) -> Router<S> {
         Router {
             routes: Vec::new(),
             state,
-            bearer_keys: Vec::new(),
-            protected_prefixes: Vec::new(),
+            protected: Vec::new(),
         }
     }
 }
@@ -218,6 +216,27 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(router.call(&allowed).status(), StatusCode::OK);
+        let doubled = router.call(&request(Method::Get, "//notes/n1"));
+        assert_eq!(doubled.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn each_prefix_keeps_its_own_keys() {
+        let router = Router::new()
+            .get("/a", health)
+            .get("/b", health)
+            .require_bearer("/a", vec!["key-a".to_string()])
+            .require_bearer("/b", vec!["key-b".to_string()]);
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Bearer key-b").unwrap();
+        let wrong = Request::new(
+            Method::Get,
+            Uri::parse("/a").unwrap(),
+            Version::Http11,
+            headers,
+            Vec::new(),
+        );
+        assert_eq!(router.call(&wrong).status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]
