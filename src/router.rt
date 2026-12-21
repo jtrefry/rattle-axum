@@ -20,6 +20,7 @@ pub struct Router<S = ()> {
     routes: Vec<Route<S>>,
     state: S,
     protected: Vec<(String, Vec<String>)>,
+    same_origin: bool,
 }
 
 impl Router<()> {
@@ -29,6 +30,7 @@ impl Router<()> {
             routes: Vec::new(),
             state: (),
             protected: Vec::new(),
+            same_origin: false,
         }
     }
 }
@@ -99,8 +101,23 @@ impl<S> Router<S> {
         self
     }
 
+    /// Refuse cross-site requests that can change state, with `403`.
+    ///
+    /// For any method but GET, HEAD, and OPTIONS, a `Sec-Fetch-Site` header
+    /// must say `same-origin` or `none`, and an `Origin` header must match the
+    /// `Host`. Browsers send at least one of them on such requests, so a page
+    /// on another site cannot post here. A request with neither, such as one
+    /// from curl or another server, passes.
+    pub fn require_same_origin(mut self) -> Router<S> {
+        self.same_origin = true;
+        self
+    }
+
     /// Dispatch `request` to a matching route.
     pub fn call(&self, request: &Request) -> Response {
+        if self.same_origin && !crate::origin::same_origin(request) {
+            return error_response(StatusCode::FORBIDDEN, "cross-site request refused");
+        }
         let path = request.uri().path();
         for (prefix, keys) in &self.protected {
             if crate::bearer::path_protected(path, prefix) {
@@ -145,6 +162,7 @@ impl Router<()> {
             routes: Vec::new(),
             state,
             protected: Vec::new(),
+            same_origin: false,
         }
     }
 }

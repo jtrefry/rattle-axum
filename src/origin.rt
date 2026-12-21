@@ -1,0 +1,81 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Cross-site request checks from standard browser headers.
+
+use http::{Method, Request};
+
+/// Whether `request` may change state: a safe method, or headers that show it
+/// came from this origin or from no page at all.
+pub fn same_origin(request: &Request) -> bool {
+    if matches!(request.method(), Method::Get | Method::Head | Method::Options) {
+        return true;
+    }
+    let headers = request.headers();
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let site = site.trim();
+        if !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")) {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get("origin") {
+        let origin = origin.trim();
+        let Some(host) = headers.get("host") else {
+            return false;
+        };
+        let authority = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .unwrap_or("");
+        if authority.is_empty() || !authority.eq_ignore_ascii_case(host.trim()) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Router;
+    use http::{HeaderMap, StatusCode, Uri, Version};
+
+    fn request(method: Method, pairs: &[(&str, &str)]) -> Request {
+        let mut headers = HeaderMap::new();
+        headers.append("Host", "app.test").unwrap();
+        for (name, value) in pairs {
+            headers.append(*name, *value).unwrap();
+        }
+        Request::new(method, Uri::parse("/save").unwrap(), Version::Http11, headers, Vec::new())
+    }
+
+    #[test]
+    fn same_origin_posts_pass() {
+        assert!(same_origin(&request(Method::Post, &[("Origin", "https://app.test"), ("Sec-Fetch-Site", "same-origin")])));
+        assert!(same_origin(&request(Method::Post, &[("Origin", "http://APP.test")])));
+        assert!(same_origin(&request(Method::Post, &[("Sec-Fetch-Site", "none")])));
+        assert!(same_origin(&request(Method::Post, &[])));
+        assert!(same_origin(&request(Method::Get, &[("Origin", "https://evil.test")])));
+    }
+
+    #[test]
+    fn cross_site_posts_are_refused() {
+        assert!(!same_origin(&request(Method::Post, &[("Origin", "https://evil.test")])));
+        assert!(!same_origin(&request(Method::Delete, &[("Origin", "https://app.test.evil.test")])));
+        assert!(!same_origin(&request(Method::Post, &[("Origin", "null")])));
+        assert!(!same_origin(&request(Method::Put, &[("Sec-Fetch-Site", "cross-site")])));
+        assert!(!same_origin(&request(Method::Post, &[("Sec-Fetch-Site", "same-site"), ("Origin", "https://app.test")])));
+    }
+
+    #[test]
+    fn the_router_answers_403() {
+        fn save() -> &'static str {
+            "saved"
+        }
+        let router = Router::new().post("/save", save).require_same_origin();
+        let refused = router.call(&request(Method::Post, &[("Origin", "https://evil.test")]));
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let allowed = router.call(&request(Method::Post, &[("Origin", "https://app.test")]));
+        assert_eq!(allowed.body(), b"saved");
+    }
+}
