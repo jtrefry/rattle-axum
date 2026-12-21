@@ -3,6 +3,7 @@
 
 //! Bearer token checks.
 
+use crypto::{ct_eq, sha256};
 use http::Request;
 
 /// Read a Bearer token from `Authorization`, if the header is well formed.
@@ -17,10 +18,14 @@ pub fn bearer_token(request: &Request) -> Option<&str> {
 }
 
 /// True when `token` matches one of `keys`. An empty key list rejects every token.
-/// Each comparison takes the same time for keys of equal length.
+///
+/// The token and each key are hashed with SHA-256 and the digests compared
+/// with `ct_eq`, so the time taken depends on neither where they differ nor
+/// how long the keys are. Every key is checked, even after a match.
 pub fn token_allowed(token: &str, keys: &[String]) -> bool {
+    let wanted = sha256(token.as_bytes());
     keys.iter()
-        .fold(false, |found, key| same_bytes(key.as_bytes(), token.as_bytes()) | found)
+        .fold(false, |found, key| ct_eq(&sha256(key.as_bytes()), &wanted) | found)
 }
 
 /// True when the segments of `path` start with the segments of `prefix`.
@@ -32,17 +37,6 @@ pub fn path_protected(path: &str, prefix: &str) -> bool {
         .split('/')
         .filter(|part| !part.is_empty())
         .all(|want| parts.next() == Some(want))
-}
-
-fn same_bytes(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 #[cfg(test)]
@@ -82,6 +76,16 @@ mod tests {
         assert!(!token_allowed("secret", &[]));
         assert!(token_allowed("secret", &["secret".to_string()]));
         assert!(!token_allowed("other", &["secret".to_string()]));
+    }
+
+    #[test]
+    fn near_misses_are_refused_and_any_key_matches() {
+        let keys = ["first-key".to_string(), "second-key".to_string()];
+        assert!(token_allowed("first-key", &keys));
+        assert!(token_allowed("second-key", &keys));
+        for token in ["first-ke", "first-keyx", "First-key", "second-key ", "", "first-keysecond-key"].iter() {
+            assert!(!token_allowed(token, &keys), "accepted {token:?}");
+        }
     }
 
     #[test]
