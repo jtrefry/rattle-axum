@@ -3,14 +3,17 @@
 
 //! Accept connections and serve a router.
 
-use std::io::BufReader;
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use http::{read_request, write_response, Error, Limits, Request, Response, StatusCode};
+use http::{
+    read_request, write_response, write_response_head, Error, Limits, Method, Request, Response,
+    StatusCode,
+};
 
 use crate::request_id::{request_id, REQUEST_ID_HEADER};
 use crate::response::error_response;
@@ -21,16 +24,20 @@ use crate::router::Router;
 pub struct ServeConfig {
     /// Header and body caps.
     pub limits: Limits,
-    /// Read and write timeout on each connection.
+    /// Deadline for reading one whole request, also the longest idle wait
+    /// between keep-alive requests, and the write timeout.
     pub timeout: Duration,
+    /// Most connections served at once. Extra connections get `503`.
+    pub max_connections: usize,
 }
 
 impl ServeConfig {
-    /// Default caps and a 30 second timeout.
+    /// Default caps, a 30 second timeout, and 256 connections.
     pub fn new() -> ServeConfig {
         ServeConfig {
             limits: Limits::new(),
             timeout: Duration::from_secs(30),
+            max_connections: 256,
         }
     }
 }
@@ -66,8 +73,7 @@ where
     )
 }
 
-/// Serve until `stop` is true. The accept loop polls the flag between
-/// connection attempts.
+/// Serve until `stop` is true.
 pub fn serve_until<S>(
     listener: TcpListener,
     router: Router<S>,
@@ -80,6 +86,11 @@ where
 }
 
 /// Serve until `stop` is true, using `config`.
+///
+/// Accept blocks, so a new connection is served at once. A watcher thread
+/// checks `stop` every 20 ms and wakes the accept with a loopback connection.
+/// After `stop`, open connections finish their current request and close,
+/// and this call waits up to `config.timeout` for them before it returns.
 pub fn serve_until_with<S>(
     listener: TcpListener,
     router: Router<S>,
@@ -89,56 +100,117 @@ pub fn serve_until_with<S>(
 where
     S: Send + Sync + 'static,
 {
-    listener.set_nonblocking(true)?;
-    let router = Arc::new(router);
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let router = Arc::clone(&router);
-                thread::spawn(move || {
-                    let _ = handle_connection(stream, router, config);
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(error),
+    let wake = wake_address(listener.local_addr()?);
+    let watcher_stop = Arc::clone(&stop);
+    thread::spawn(move || {
+        while !watcher_stop.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
         }
+        let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+    });
+    let router = Arc::new(router);
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if active.fetch_add(1, Ordering::SeqCst) >= config.max_connections {
+            active.fetch_sub(1, Ordering::SeqCst);
+            reject_busy(stream, config.timeout);
+            continue;
+        }
+        let router = Arc::clone(&router);
+        let active = Arc::clone(&active);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            let _ = handle_connection(stream, router, config, stop);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    let deadline = Instant::now() + config.timeout;
+    while active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+fn wake_address(local: SocketAddr) -> SocketAddr {
+    let ip = match local.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, local.port())
+}
+
+fn reject_busy(mut stream: TcpStream, timeout: Duration) {
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut response = error_response(StatusCode::SERVICE_UNAVAILABLE, "server busy");
+    response.set_header("Connection", "close");
+    let _ = write_response(&mut stream, &response);
+}
+
+/// Reader that fails once a request deadline passes. Each read waits at most
+/// until the deadline, so a peer that trickles bytes cannot hold a
+/// connection past one timeout.
+struct DeadlineReader {
+    stream: TcpStream,
+    ends: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.ends {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline passed"));
+        }
+        self.stream.set_read_timeout(Some(self.ends - now))?;
+        self.stream.read(buf)
+    }
 }
 
 fn handle_connection<S>(
     stream: TcpStream,
     router: Arc<Router<S>>,
     config: ServeConfig,
+    stop: Arc<AtomicBool>,
 ) -> Result<(), Error>
 where
     S: Send + Sync + 'static,
 {
-    stream.set_read_timeout(Some(config.timeout))?;
     stream.set_write_timeout(Some(config.timeout))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(DeadlineReader {
+        stream,
+        ends: Instant::now() + config.timeout,
+    });
     loop {
+        reader.get_mut().ends = Instant::now() + config.timeout;
         match read_request(&mut reader, &config.limits) {
             Ok(mut request) => {
                 let started = Instant::now();
                 let id = request_id(&request);
                 request.set_header(REQUEST_ID_HEADER, &id);
-                let keep_alive = request.keep_alive();
+                let keep_alive = request.keep_alive() && !stop.load(Ordering::SeqCst);
                 let mut response = router.call(&request);
                 response.set_header(REQUEST_ID_HEADER, &id);
                 set_connection_header(&mut response, keep_alive);
                 log_request(&id, &request, &response, started);
-                write_response(&mut writer, &response)?;
+                if *request.method() == Method::Head {
+                    write_response_head(&mut writer, &response)?;
+                } else {
+                    write_response(&mut writer, &response)?;
+                }
                 if !keep_alive {
                     break;
                 }
             }
+            Err(Error::UnexpectedEof) => break,
             Err(error) => {
                 let started = Instant::now();
                 let id = crate::request_id::new_request_id();
@@ -161,9 +233,14 @@ fn set_connection_header(response: &mut Response, keep_alive: bool) {
     }
 }
 
+/// Edge error response. Socket and IO details stay in the log.
 fn error_from_http(error: &Error) -> Response {
     let status = StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
-    let mut response = error_response(status, &error.to_string());
+    let message = match error {
+        Error::Io(_) => "server error".to_string(),
+        other => other.to_string(),
+    };
+    let mut response = error_response(status, &message);
     response.set_header("Connection", "close");
     response
 }
@@ -266,10 +343,9 @@ mod tests {
         let stop_flag = Arc::clone(&stop);
         thread::spawn(move || {
             let router = Router::new().get("/health", health);
-            let config = ServeConfig {
-                limits: Limits::with_caps(32, 1024),
-                timeout: Duration::from_secs(2),
-            };
+            let mut config = ServeConfig::new();
+            config.limits = Limits::with_caps(32, 1024);
+            config.timeout = Duration::from_secs(2);
             serve_until_with(listener, router, stop_flag, config).unwrap();
         });
         thread::sleep(Duration::from_millis(50));
@@ -296,10 +372,8 @@ mod tests {
         let stop_flag = Arc::clone(&stop);
         thread::spawn(move || {
             let router = Router::new().get("/health", health);
-            let config = ServeConfig {
-                limits: Limits::new(),
-                timeout: Duration::from_millis(150),
-            };
+            let mut config = ServeConfig::new();
+            config.timeout = Duration::from_millis(150);
             serve_until_with(listener, router, stop_flag, config).unwrap();
         });
         thread::sleep(Duration::from_millis(50));
@@ -311,5 +385,94 @@ mod tests {
         let _ = TcpStream::connect(("127.0.0.1", port));
         assert!(body.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
         assert!(body.contains("\"error\""));
+    }
+
+    #[test]
+    fn trickled_headers_hit_the_request_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let router = Router::new().get("/health", health);
+            let mut config = ServeConfig::new();
+            config.timeout = Duration::from_millis(300);
+            serve_with(listener, router, config).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = Instant::now();
+        for byte in b"GET /health HTTP/1.1\r\nHost: x\r\n" {
+            if client.write_all(&[*byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let mut body = String::new();
+        let _ = client.read_to_string(&mut body);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(body.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
+    }
+
+    #[test]
+    fn extra_connections_get_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let router = Router::new().get("/health", health);
+            let mut config = ServeConfig::new();
+            config.max_connections = 1;
+            config.timeout = Duration::from_secs(2);
+            serve_with(listener, router, config).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let _held = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut body = String::new();
+        let _ = second.read_to_string(&mut body);
+        assert!(body.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+    }
+
+    #[test]
+    fn head_returns_headers_without_a_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let router = Router::new().get("/health", health);
+            serve(listener, router).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(body.contains("Content-Length: 2\r\n"));
+        assert!(body.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn stop_waits_for_an_open_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let router = Router::new().get("/health", health);
+            serve_until(listener, router, stop_flag).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        stop.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(100));
+        client.write_all(b"\r\n").unwrap();
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(body.contains("Connection: close\r\n"));
+        handle.join().unwrap();
     }
 }

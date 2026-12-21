@@ -17,13 +17,32 @@ pub fn bearer_token(request: &Request) -> Option<&str> {
 }
 
 /// True when `token` matches one of `keys`. An empty key list rejects every token.
+/// Each comparison takes the same time for keys of equal length.
 pub fn token_allowed(token: &str, keys: &[String]) -> bool {
-    keys.iter().any(|key| key == token)
+    keys.iter()
+        .fold(false, |found, key| same_bytes(key.as_bytes(), token.as_bytes()) | found)
 }
 
-/// True when `path` equals `prefix` or continues with `/`.
+/// True when the segments of `path` start with the segments of `prefix`.
+/// Empty segments are skipped, the same way routes match, so `//notes/n1`
+/// is protected by `/notes`.
 pub fn path_protected(path: &str, prefix: &str) -> bool {
-    path == prefix || path.starts_with(&format!("{prefix}/"))
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    prefix
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .all(|want| parts.next() == Some(want))
+}
+
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -71,5 +90,13 @@ mod tests {
         assert!(path_protected("/notes/n1", "/notes"));
         assert!(!path_protected("/health", "/notes"));
         assert!(!path_protected("/notesx", "/notes"));
+    }
+
+    #[test]
+    fn prefix_covers_paths_with_empty_segments() {
+        assert!(path_protected("//notes/n1", "/notes"));
+        assert!(path_protected("/notes//n1", "/notes"));
+        assert!(path_protected("/notes/", "/notes"));
+        assert!(path_protected("/anything", "/"));
     }
 }

@@ -21,33 +21,32 @@ pub fn parse_query(query: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Decode `+` and `%XX` into bytes, then read them as UTF-8. Invalid UTF-8
+/// becomes U+FFFD.
 fn decode(text: &str) -> String {
-    let mut out = String::new();
     let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        match bytes[index] {
-            b'+' => {
-                out.push(' ');
+        let byte = bytes[index];
+        let high = bytes.get(index + 1).and_then(|next| from_hex(*next));
+        let low = bytes.get(index + 2).and_then(|next| from_hex(*next));
+        match (byte, high, low) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(high * 16 + low);
+                index += 3;
+            }
+            (b'+', _, _) => {
+                out.push(b' ');
                 index += 1;
             }
-            b'%' if index + 2 < bytes.len() => {
-                if let (Some(high), Some(low)) = (from_hex(bytes[index + 1]), from_hex(bytes[index + 2]))
-                {
-                    out.push((high * 16 + low) as char);
-                    index += 3;
-                } else {
-                    out.push('%');
-                    index += 1;
-                }
-            }
-            byte => {
-                out.push(byte as char);
+            _ => {
+                out.push(byte);
                 index += 1;
             }
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn from_hex(byte: u8) -> Option<u8> {
@@ -73,5 +72,12 @@ mod tests {
                 ("n".to_string(), "1".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn decodes_percent_utf8() {
+        let pairs = parse_query(Some("q=caf%C3%A9&r=%zz"));
+        assert_eq!(pairs[0].1, "caf\u{e9}");
+        assert_eq!(pairs[1].1, "%zz");
     }
 }

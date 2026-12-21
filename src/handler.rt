@@ -8,7 +8,7 @@ use std::sync::Arc;
 use http::Request;
 use json::Value;
 
-use crate::extract::{json_from_request, path_param, Json, Params, Path, Query, State};
+use crate::extract::{json_from_request, Json, Params, Path, Query, State};
 use crate::query::parse_query;
 use crate::response::{error_response, IntoResponse};
 
@@ -155,11 +155,6 @@ where
     S: 'static,
 {
     Arc::new(handler)
-}
-
-/// Look up a named path capture. Used by tests and handlers.
-pub fn capture(params: &Params, name: &str) -> Option<String> {
-    path_param(params, name)
 }
 
 #[cfg(test)]
