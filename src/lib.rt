@@ -10,6 +10,7 @@
 
 mod bearer;
 mod extract;
+mod form;
 mod handler;
 mod path;
 mod query;
@@ -20,6 +21,7 @@ mod serve;
 
 pub use bearer::{bearer_token, path_protected, token_allowed};
 pub use extract::{FromRequest, Json, Params, Path, Query, State};
+pub use form::{form_field, Cookies, Form, FromField, FromForm};
 pub use handler::{
     Extracting, Handler, IntoHandler, IsHandler, SharedHandler, WithJson, WithPath, WithQuery,
     WithState, WithStateJson, WithStatePath, WithStatePathJson,

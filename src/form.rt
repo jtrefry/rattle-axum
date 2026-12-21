@@ -1,0 +1,225 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! URL-encoded form bodies and cookies.
+
+use http::{parse_cookies, Request, Response, StatusCode};
+
+use crate::extract::{FromRequest, Params};
+use crate::query::parse_query;
+use crate::response::error_response;
+
+/// A typed `application/x-www-form-urlencoded` body.
+///
+/// Another content type gets `415`. A field that is missing, repeated, or
+/// does not parse gets `422`, naming the field, such as
+/// `{"error":"count: expected an integer"}`. Fields the type does not name
+/// are ignored, since forms also carry buttons and tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Form<T>(pub T);
+
+/// A form field value: `None` when the field is absent.
+pub trait FromField: Sized {
+    /// Read the field from its values, in order.
+    fn from_field(values: &[&str]) -> Result<Self, &'static str>;
+}
+
+/// A type read from form fields. Derive it with `#[derive(FromForm)]`.
+pub trait FromForm: Sized {
+    /// Read from (name, value) pairs. Errors name the field.
+    fn from_form(pairs: &[(String, String)]) -> Result<Self, String>;
+}
+
+/// Values of field `name`, for the derive.
+pub fn form_field<T: FromField>(pairs: &[(String, String)], name: &str) -> Result<T, String> {
+    let values: Vec<&str> = pairs.iter().filter(|(key, _)| key == name).map(|(_, value)| value.as_str()).collect();
+    T::from_field(&values).map_err(|why| format!("{name}: {why}"))
+}
+
+fn one<'a>(values: &[&'a str]) -> Result<Option<&'a str>, &'static str> {
+    match values {
+        [] => Ok(None),
+        [value] => Ok(Some(value)),
+        _ => Err("repeated field"),
+    }
+}
+
+impl FromField for String {
+    fn from_field(values: &[&str]) -> Result<String, &'static str> {
+        one(values)?.map(str::to_string).ok_or("missing field")
+    }
+}
+
+impl<T: FromField> FromField for Option<T> {
+    /// Absent, or empty as a blank input sends it, is `None`.
+    fn from_field(values: &[&str]) -> Result<Option<T>, &'static str> {
+        match one(values)? {
+            None | Some("") => Ok(None),
+            Some(_) => T::from_field(values).map(Some),
+        }
+    }
+}
+
+impl FromField for bool {
+    /// A checkbox: present means checked.
+    fn from_field(values: &[&str]) -> Result<bool, &'static str> {
+        Ok(one(values)?.is_some())
+    }
+}
+
+impl FromField for Vec<String> {
+    /// Every value, as a multiple select sends them.
+    fn from_field(values: &[&str]) -> Result<Vec<String>, &'static str> {
+        Ok(values.iter().map(|value| value.to_string()).collect())
+    }
+}
+
+macro_rules! integer_field {
+    ($($integer:ty),*) => {$(
+        impl FromField for $integer {
+            fn from_field(values: &[&str]) -> Result<$integer, &'static str> {
+                let text = one(values)?.ok_or("missing field")?;
+                text.trim().parse::<$integer>().map_err(|_| "expected an integer")
+            }
+        }
+    )*};
+}
+
+integer_field!(i64, i32, u64, u32, u16, u8, usize);
+
+/// Derive [`FromForm`] for a struct with named fields, each a [`FromField`].
+#[macro_export]
+macro_rules! FromForm {
+    derive() (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $($(#[$field_meta:meta])* $field_vis:vis $field:ident : $ty:ty),* $(,)?
+        }
+    ) => {
+        impl $crate::FromForm for $name {
+            fn from_form(pairs: &[(String, String)]) -> Result<$name, String> {
+                Ok($name {
+                    $($field: $crate::form_field(pairs, stringify!($field))?,)*
+                })
+            }
+        }
+    };
+}
+
+impl<S, T: FromForm> FromRequest<S> for Form<T> {
+    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Form<T>, Response> {
+        let media = request.headers().get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_string();
+        if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            return Err(error_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected Content-Type: application/x-www-form-urlencoded",
+            ));
+        }
+        let Ok(text) = std::str::from_utf8(request.body()) else {
+            return Err(error_response(StatusCode::BAD_REQUEST, "form is not UTF-8"));
+        };
+        let pairs = parse_query(Some(text));
+        T::from_form(&pairs)
+            .map(Form)
+            .map_err(|why| error_response(StatusCode::UNPROCESSABLE_ENTITY, &why))
+    }
+}
+
+/// The request's cookies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cookies(pub Vec<(String, String)>);
+
+impl Cookies {
+    /// The value of the first cookie named `name`.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    }
+}
+
+impl<S> FromRequest<S> for Cookies {
+    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Cookies, Response> {
+        let mut all = Vec::new();
+        for (name, value) in request.headers().iter() {
+            if name.eq_ignore_ascii_case("cookie") {
+                all.extend(parse_cookies(value));
+            }
+        }
+        Ok(Cookies(all))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FromForm;
+    use http::{HeaderMap, Method, Uri, Version};
+
+    #[derive(Debug, PartialEq, FromForm)]
+    struct Signup {
+        name: String,
+        age: u8,
+        newsletter: bool,
+        nickname: Option<String>,
+        topics: Vec<String>,
+    }
+
+    fn post(content_type: &str, body: &str) -> Request {
+        let mut headers = HeaderMap::new();
+        headers.append("Content-Type", content_type).unwrap();
+        headers.append("Cookie", "sid=abc; theme=dark").unwrap();
+        Request::new(Method::Post, Uri::parse("/signup").unwrap(), Version::Http11, headers, body.as_bytes().to_vec())
+    }
+
+    fn signup(request: &Request) -> Result<Signup, Response> {
+        <Form<Signup> as FromRequest<()>>::from_request(request, &Vec::new(), &()).map(|Form(value)| value)
+    }
+
+    fn message(response: &Response) -> String {
+        String::from_utf8(response.body().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn decodes_a_form() {
+        let form = "name=Ada+Lovelace&age=36&newsletter=on&nickname=&topics=math&topics=looms&submit=Go&_csrf=t";
+        assert_eq!(
+            signup(&post("application/x-www-form-urlencoded", form)).unwrap(),
+            Signup {
+                name: "Ada Lovelace".to_string(),
+                age: 36,
+                newsletter: true,
+                nickname: None,
+                topics: vec!["math".to_string(), "looms".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn errors_name_the_field() {
+        let content = "application/x-www-form-urlencoded; charset=utf-8";
+        let missing = signup(&post(content, "age=3")).unwrap_err();
+        assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(message(&missing).contains("name: missing field"));
+        let range = signup(&post(content, "name=a&age=300")).unwrap_err();
+        assert!(message(&range).contains("age: expected an integer"));
+        let repeated = signup(&post(content, "name=a&name=b&age=1")).unwrap_err();
+        assert!(message(&repeated).contains("name: repeated field"));
+        let unchecked = signup(&post(content, "name=a&age=1")).unwrap();
+        assert!(!unchecked.newsletter);
+    }
+
+    #[test]
+    fn other_content_types_are_refused() {
+        let response = signup(&post("application/json", "{}")).unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn cookies_extractor_reads_every_cookie_header() {
+        let mut request = post("text/plain", "");
+        request.headers_mut().append("cookie", "late=1").unwrap();
+        let cookies = <Cookies as FromRequest<()>>::from_request(&request, &Vec::new(), &()).unwrap();
+        assert_eq!(cookies.get("sid"), Some("abc"));
+        assert_eq!(cookies.get("late"), Some("1"));
+        assert_eq!(cookies.get("missing"), None);
+    }
+}
