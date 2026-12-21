@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use http::{
-    read_request, write_response, write_response_head, Error, Limits, Method, Request, Response,
-    StatusCode,
+    read_request, write_response, write_response_head, write_streaming_response, Error, Framing,
+    Limits, Method, Request, Response, StatusCode, Version,
 };
 
 use crate::request_id::{request_id, REQUEST_ID_HEADER};
@@ -196,13 +196,26 @@ where
                 let started = Instant::now();
                 let id = request_id(&request);
                 request.set_header(REQUEST_ID_HEADER, &id);
-                let keep_alive = request.keep_alive() && !stop.load(Ordering::SeqCst);
                 let mut response = router.call(&request);
+                let is_head = *request.method() == Method::Head;
+                // HTTP/1.0 cannot read chunks, so a stream to it ends by close.
+                let framing = if request.version() == Version::Http10 {
+                    Framing::UntilClose
+                } else {
+                    Framing::Chunked
+                };
+                let ends_by_close =
+                    response.is_streaming() && !is_head && framing == Framing::UntilClose;
+                let keep_alive =
+                    request.keep_alive() && !stop.load(Ordering::SeqCst) && !ends_by_close;
                 response.set_header(REQUEST_ID_HEADER, &id);
                 set_connection_header(&mut response, keep_alive);
                 log_request(&id, &request, &response, started);
-                if *request.method() == Method::Head {
+                if is_head {
                     write_response_head(&mut writer, &response)?;
+                } else if response.is_streaming() {
+                    // A failed stream returns here and closes the connection.
+                    write_streaming_response(&mut writer, response, framing)?;
                 } else {
                     write_response(&mut writer, &response)?;
                 }
@@ -266,6 +279,7 @@ fn log_error(id: &str, error: &Error, response: &Response, started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Json, Path};
     use std::io::{Read, Write};
     use std::time::Duration;
 
@@ -295,6 +309,95 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(body.to_ascii_lowercase().contains("x-request-id:"));
         assert!(body.ends_with("ok"));
+    }
+
+    fn streamed() -> Response {
+        let mut parts = vec![b"<p>shell</p>".to_vec(), b"<p>late</p>".to_vec()].into_iter();
+        let mut response = Response::streaming(StatusCode::OK, move || parts.next().map(Ok));
+        response.set_header("Content-Type", "text/html; charset=utf-8");
+        response
+    }
+
+    fn exchange(router: Router, request: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        thread::spawn(move || {
+            serve_until(listener, router, stop_flag).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(request).unwrap();
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        body
+    }
+
+    #[test]
+    fn streams_chunks_to_http11_clients() {
+        let body = exchange(
+            Router::new().get("/page", streamed),
+            b"GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(body.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(body.to_ascii_lowercase().contains("x-request-id:"));
+        assert!(body.ends_with("\r\n\r\nc\r\n<p>shell</p>\r\nb\r\n<p>late</p>\r\n0\r\n\r\n"));
+    }
+
+    #[test]
+    fn streams_raw_to_http10_clients_and_closes() {
+        let body = exchange(
+            Router::new().get("/page", streamed),
+            b"GET /page HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        );
+        assert!(!body.contains("Transfer-Encoding"));
+        assert!(body.contains("Connection: close\r\n"));
+        assert!(body.ends_with("\r\n\r\n<p>shell</p><p>late</p>"));
+    }
+
+    #[test]
+    fn head_of_a_stream_has_no_body() {
+        let body = exchange(
+            Router::new().get("/page", streamed),
+            b"HEAD /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(body.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(body.ends_with("\r\n\r\n"));
+    }
+
+    #[derive(json::FromJson, json::ToJson)]
+    struct Task {
+        title: String,
+        done: bool,
+    }
+
+    fn rename(Path(id): Path<String>, Json(task): Json<Task>) -> (StatusCode, Json<Task>) {
+        let title = format!("{id}: {}", task.title);
+        (StatusCode::CREATED, Json(Task { title, done: task.done }))
+    }
+
+    #[test]
+    fn typed_handlers_serve_json() {
+        let body = exchange(
+            Router::new().post("/tasks/{id}", rename),
+            b"POST /tasks/7 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"title\":\"ship\",\"done\":true}",
+        );
+        assert!(body.starts_with("HTTP/1.1 201 Created\r\n"));
+        assert!(body.ends_with(r#"{"title":"7: ship","done":true}"#));
+    }
+
+    #[test]
+    fn typed_handlers_reject_bad_shapes() {
+        let body = exchange(
+            Router::new().post("/tasks/{id}", rename),
+            b"POST /tasks/7 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"title\":\"ship\",\"done\":1}",
+        );
+        assert!(body.starts_with("HTTP/1.1 422 Unprocessable Content\r\n"));
+        assert!(body.contains("$.done: expected a bool"));
     }
 
     #[test]

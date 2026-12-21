@@ -4,7 +4,7 @@
 //! Convert handler return values into HTTP responses.
 
 use http::{Response, StatusCode};
-use json::Value;
+use json::{ToJson, Value};
 
 use crate::extract::Json;
 
@@ -42,17 +42,31 @@ impl IntoResponse for String {
     }
 }
 
-impl IntoResponse for (StatusCode, &'static str) {
+/// Any response with its status replaced, such as `(StatusCode::CREATED,
+/// Json(task))`.
+impl<R: IntoResponse> IntoResponse for (StatusCode, R) {
     fn into_response(self) -> Response {
-        let mut response = Response::new(self.0, self.1.as_bytes());
-        response.set_header("Content-Type", "text/plain; charset=utf-8");
+        let mut response = self.1.into_response();
+        *response.status_mut() = self.0;
         response
     }
 }
 
-impl IntoResponse for Json<Value> {
+/// `Ok` and `Err` each become their own response, so a handler can return
+/// `Result<Json<T>, ApiError>` and use `?`.
+impl<T: IntoResponse, E: IntoResponse> IntoResponse for Result<T, E> {
     fn into_response(self) -> Response {
-        match json::to_vec(&self.0) {
+        match self {
+            Ok(value) => value.into_response(),
+            Err(error) => error.into_response(),
+        }
+    }
+}
+
+/// A JSON body from any [`ToJson`] value, including [`Value`].
+impl<T: ToJson> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        match json::to_vec(&self.0.to_json()) {
             Ok(body) => {
                 let mut response = Response::new(StatusCode::OK, body);
                 response.set_header("Content-Type", "application/json");
@@ -103,6 +117,32 @@ mod tests {
         let response = StatusCode::NOT_FOUND.into_response();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(response.body().is_empty());
+    }
+
+    #[derive(json::ToJson)]
+    struct Created {
+        id: u32,
+    }
+
+    #[test]
+    fn typed_json_and_status_pairs() {
+        let response = (StatusCode::CREATED, Json(Created { id: 4 })).into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers().get("content-type"), Some("application/json"));
+        assert_eq!(response.body(), br#"{"id":4}"#);
+        let text = (StatusCode::from_u16(202).unwrap(), "queued").into_response();
+        assert_eq!(text.status().as_u16(), 202);
+        assert_eq!(text.body(), b"queued");
+        let value = Json(Value::Bool(true)).into_response();
+        assert_eq!(value.body(), b"true");
+    }
+
+    #[test]
+    fn results_pick_their_side() {
+        let ok: Result<&'static str, StatusCode> = Ok("fine");
+        assert_eq!(ok.into_response().body(), b"fine");
+        let err: Result<&'static str, StatusCode> = Err(StatusCode::CONFLICT);
+        assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
     }
 
     #[test]

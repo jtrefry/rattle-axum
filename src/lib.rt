@@ -19,10 +19,10 @@ mod router;
 mod serve;
 
 pub use bearer::{bearer_token, path_protected, token_allowed};
-pub use extract::{Json, Path, Query, State};
+pub use extract::{FromRequest, Json, Params, Path, Query, State};
 pub use handler::{
-    Handler, WithJson, WithPath, WithQuery, WithState, WithStateJson, WithStatePath,
-    WithStatePathJson,
+    Extracting, Handler, IntoHandler, IsHandler, SharedHandler, WithJson, WithPath, WithQuery,
+    WithState, WithStateJson, WithStatePath, WithStatePathJson,
 };
 pub use http;
 pub use json;

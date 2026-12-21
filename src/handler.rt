@@ -3,12 +3,13 @@
 
 //! Handler functions stored on the router.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use http::Request;
 use json::Value;
 
-use crate::extract::{json_from_request, Json, Params, Path, Query, State};
+use crate::extract::{json_from_request, FromRequest, Json, Params, Path, Query, State};
 use crate::query::parse_query;
 use crate::response::{error_response, IntoResponse};
 
@@ -148,6 +149,85 @@ where
 /// Shared handler object.
 pub type SharedHandler<S> = Arc<dyn Handler<S>>;
 
+/// Anything the router accepts as a route handler.
+///
+/// A function whose arguments are all extractors ([`FromRequest`]) is a
+/// handler, with up to six arguments in any order:
+///
+/// ```rust
+/// fn update(State(db): State<Db>, Path(id): Path<String>, Json(task): Json<Task>) -> StatusCode
+/// ```
+///
+/// So is any [`Handler`], such as a function with no arguments or one of the
+/// `With*` wrappers. `T` only tells the impls apart; callers never name it.
+pub trait IntoHandler<T, S> {
+    /// Box the handler for the route table.
+    fn into_handler(self) -> SharedHandler<S>;
+}
+
+/// Marks a value that is already a [`Handler`].
+pub struct IsHandler;
+
+impl<S, H> IntoHandler<IsHandler, S> for H
+where
+    H: Handler<S> + 'static,
+    S: 'static,
+{
+    fn into_handler(self) -> SharedHandler<S> {
+        shared(self)
+    }
+}
+
+/// A function of extractors, adapted to [`Handler`].
+pub struct Extracting<F, T> {
+    function: F,
+    arguments: PhantomData<fn() -> T>,
+}
+
+macro_rules! extracting_handler {
+    ($($argument:ident),+) => {
+        impl<S, F, R, $($argument),+> Handler<S> for Extracting<F, ($($argument,)+)>
+        where
+            F: Fn($($argument),+) -> R + Send + Sync,
+            R: IntoResponse,
+            $($argument: FromRequest<S>,)+
+        {
+            #[allow(non_snake_case)]
+            fn call(&self, request: &Request, params: &Params, state: &S) -> http::Response {
+                $(
+                    let $argument = match $argument::from_request(request, params, state) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
+                )+
+                (self.function)($($argument),+).into_response()
+            }
+        }
+
+        impl<S, F, R, $($argument),+> IntoHandler<($($argument,)+), S> for F
+        where
+            F: Fn($($argument),+) -> R + Send + Sync + 'static,
+            R: IntoResponse + 'static,
+            S: 'static,
+            $($argument: FromRequest<S> + 'static,)+
+        {
+            fn into_handler(self) -> SharedHandler<S> {
+                shared(Extracting {
+                    function: self,
+                    arguments: PhantomData,
+                })
+            }
+        }
+    };
+}
+
+extracting_handler!(T1);
+extracting_handler!(T1, T2);
+extracting_handler!(T1, T2, T3);
+extracting_handler!(T1, T2, T3, T4);
+extracting_handler!(T1, T2, T3, T4, T5);
+extracting_handler!(T1, T2, T3, T4, T5, T6);
+
 /// Box a handler function.
 pub fn shared<S, H>(handler: H) -> SharedHandler<S>
 where
@@ -181,6 +261,66 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.body(), b"ok");
         let _ = "ok".into_response();
+    }
+
+    fn get(path: &str) -> Request {
+        Request::new(
+            Method::Get,
+            Uri::parse(path).unwrap(),
+            Version::Http11,
+            HeaderMap::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn extractor_functions_become_handlers() {
+        fn show(State(prefix): State<String>, Path(name): Path<String>) -> String {
+            format!("{prefix} {name}")
+        }
+        let handler: SharedHandler<String> = show.into_handler();
+        let params = vec![("name".to_string(), "ada".to_string())];
+        let response = handler.call(&get("/hello/ada"), &params, &"hello".to_string());
+        assert_eq!(response.body(), b"hello ada");
+    }
+
+    #[test]
+    fn the_first_failing_extractor_answers() {
+        fn show(Path(name): Path<String>, State(prefix): State<String>) -> String {
+            format!("{prefix} {name}")
+        }
+        let handler: SharedHandler<String> = show.into_handler();
+        let response = handler.call(&get("/hello"), &Vec::new(), &"hello".to_string());
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn six_extractors_fit() {
+        fn all(
+            State(n): State<u8>,
+            Path(id): Path<String>,
+            Query(query): Query<Vec<(String, String)>>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> String {
+            format!("{n} {id} {} {} {} {}", query.len(), method.as_str(), uri.path(), headers.len())
+        }
+        let handler: SharedHandler<u8> = all.into_handler();
+        let params = vec![("id".to_string(), "9".to_string())];
+        let response = handler.call(&get("/items/9?a=1"), &params, &4);
+        assert_eq!(response.body(), b"4 9 1 GET /items/9 0");
+    }
+
+    #[test]
+    fn handlers_and_wrappers_still_convert() {
+        let plain: SharedHandler<()> = health.into_handler();
+        assert_eq!(plain.call(&get("/health"), &Vec::new(), &()).body(), b"ok");
+        fn ready(State(flag): State<bool>) -> &'static str {
+            if flag { "ready" } else { "starting" }
+        }
+        let wrapped: SharedHandler<bool> = WithState(ready).into_handler();
+        assert_eq!(wrapped.call(&get("/ready"), &Vec::new(), &true).body(), b"ready");
     }
 
     #[test]
