@@ -20,3 +20,9 @@ local_path_override(
     module_name = "rattle_json",
     path = "../rattle-json",
 )
+
+bazel_dep(name = "rattle_crypto")
+local_path_override(
+    module_name = "rattle_crypto",
+    path = "../rattle-crypto",
+)

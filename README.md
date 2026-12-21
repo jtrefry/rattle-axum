@@ -23,7 +23,7 @@ This slice covers:
 - `serve`, `serve_with`, `serve_until`, and `serve_until_with`. `serve_until` returns after `stop` is set.
 - `ServeConfig` for header and body caps and a connection timeout
 - Request IDs on `x-request-id`, plus a request log line on stderr
-- `Router::require_bearer` for Bearer checks on a path prefix. Missing or unknown keys get `401`. An empty key list rejects every request under that prefix.
+- `Router::require_bearer` for Bearer checks on a path prefix. Missing or unknown keys get `401`. An empty key list rejects every request under that prefix. Keys are compared as SHA-256 digests in constant time, using [`rattle-crypto`](https://github.com/jtrefry/rattle-crypto), so timing reveals neither a key nor its length.
 
 Build a `Router`, attach routes, share state with `State`, and start the server with `serve`. This crate re-exports `http` and `json`. Edge errors such as invalid JSON, oversized requests, timeouts, `404`, and `405` use the JSON error body. `serve` reuses a valid caller `x-request-id` or mints one, writes that header on the response, and logs method, path, status, and duration.
 
@@ -35,11 +35,12 @@ Develop on x86-64 Linux. Sibling clones under one parent folder are the local Ba
 git clone https://github.com/anthropics/rattle.git
 git clone https://github.com/jtrefry/rattle-http.git
 git clone https://github.com/jtrefry/rattle-json.git
+git clone https://github.com/jtrefry/rattle-crypto.git
 git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-On the VM those folders live under `/home/j`. `MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_http` at `../rattle-http`, and `rattle_json` at `../rattle-json`.
+`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, and `rattle_crypto` at `../rattle-crypto`.
 
 ## Build and test
 
