@@ -22,7 +22,7 @@ This slice covers:
 - `error_response` for a JSON body of the form `{"error":"..."}`
 - `serve`, `serve_with`, `serve_until`, and `serve_until_with`. `serve_until` returns after `stop` is set.
 - `ServeConfig` for header and body caps, a connection timeout, and a WebSocket idle limit
-- `ws::WebSocketUpgrade`, `ws::WebSocket`, `ws::WebSocketSender`, `ws::Message`, and `ws::CloseFrame` for WebSockets
+- `ws::WebSocketUpgrade`, `ws::WebSocket`, `ws::WebSocketSender`, `ws::Message`, `ws::CloseFrame`, and `ws::RateLimit` for WebSockets
 - Request IDs on `x-request-id`, plus a request log line on stderr
 - `Router::require_bearer` for Bearer checks on a path prefix. Missing or unknown keys get `401`. An empty key list rejects every request under that prefix. Keys are compared as SHA-256 digests in constant time, using [`rattle-crypto`](https://github.com/jtrefry/rattle-crypto), so timing reveals neither a key nor its length.
 
@@ -76,6 +76,7 @@ let router = Router::new().get("/live", live);
 - The extractor needs `GET` over HTTP/1.1 with `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`, and a valid key. A plain request gets `426`.
 - Browsers do not apply CORS to WebSockets, so a page on another site could open one with your cookies. A browser `Origin` that does not match `Host`, or a cross-site `Sec-Fetch-Site`, gets `403`. Clients that send no `Origin` are not browser pages and may connect.
 - `recv` joins fragments, answers pings, and finishes the close handshake. A message over the cap (64 KiB by default, set with `max_message_size`) closes with `1009`, bad UTF-8 with `1007`, and a protocol error with `1002`. Each returns the error once, and then `recv` returns `None`.
+- A peer may send 50 frames a second on average, with bursts of 100, pings included. Over that, the socket closes with `1008`. Change it with `rate_limit(RateLimit { per_second, burst })`.
 - `WebSocketSender` is `Clone` and writes whole frames under a lock, so many threads can push to one socket. `close` starts the close handshake, and `shutdown` drops the connection at once.
 - A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) gets `Error::Timeout` from `recv`, so clients should send a heartbeat more often than that. Each open socket holds a thread and counts toward `max_connections`. `serve_until`'s `stop` does not cut open sockets off.
 
