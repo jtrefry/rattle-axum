@@ -22,6 +22,7 @@
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use http::ws::{is_websocket_key, read_frame, websocket_accept, write_frame, Frame, OpCode};
 use http::{Error, Method, Request, Response, StatusCode, Upgraded, Version};
@@ -32,6 +33,12 @@ use crate::response::error_response;
 
 /// Default cap on one whole message, after its fragments are joined.
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Default frames a peer may send per second, on average.
+pub const DEFAULT_FRAMES_PER_SECOND: u32 = 50;
+
+/// Default burst of frames a peer may send at once.
+pub const DEFAULT_FRAME_BURST: u32 = 100;
 
 /// Close codes from RFC 6455.
 pub mod close_code {
@@ -87,6 +94,62 @@ pub enum Message {
 pub struct WebSocketUpgrade {
     accept: String,
     max_message_bytes: usize,
+    limit: RateLimit,
+}
+
+/// Frames a peer may send: `per_second` on average, `burst` at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimit {
+    /// Frames added back to the allowance each second.
+    pub per_second: u32,
+    /// Most frames allowed at once.
+    pub burst: u32,
+}
+
+impl RateLimit {
+    /// 50 frames a second, with bursts of 100.
+    pub fn new() -> RateLimit {
+        RateLimit {
+            per_second: DEFAULT_FRAMES_PER_SECOND,
+            burst: DEFAULT_FRAME_BURST,
+        }
+    }
+}
+
+impl Default for RateLimit {
+    fn default() -> RateLimit {
+        RateLimit::new()
+    }
+}
+
+/// Token bucket over frames read.
+struct Bucket {
+    limit: RateLimit,
+    tokens: f64,
+    checked: Instant,
+}
+
+impl Bucket {
+    fn new(limit: RateLimit) -> Bucket {
+        Bucket {
+            limit,
+            tokens: f64::from(limit.burst),
+            checked: Instant::now(),
+        }
+    }
+
+    /// Spend one token, or say the peer is over its limit.
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.checked).as_secs_f64() * f64::from(self.limit.per_second);
+        self.checked = now;
+        self.tokens = (self.tokens + refill).min(f64::from(self.limit.burst));
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
 }
 
 impl<S> FromRequest<S> for WebSocketUpgrade {
@@ -128,6 +191,7 @@ impl<S> FromRequest<S> for WebSocketUpgrade {
         Ok(WebSocketUpgrade {
             accept: websocket_accept(key),
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            limit: RateLimit::new(),
         })
     }
 }
@@ -140,12 +204,23 @@ impl WebSocketUpgrade {
         self
     }
 
+    /// Let the peer send `limit.per_second` frames a second on average and
+    /// `limit.burst` at once. Pings and control frames count. A peer over
+    /// the limit is closed with [`close_code::POLICY`]. The default is 50 a
+    /// second with bursts of 100.
+    pub fn rate_limit(mut self, limit: RateLimit) -> WebSocketUpgrade {
+        self.limit = limit;
+        self
+    }
+
     /// Answer `101` and run `callback` on the socket once the head is sent.
     /// The connection closes when `callback` returns.
     pub fn on_upgrade(self, callback: impl FnOnce(WebSocket) + Send + 'static) -> Response {
         let max = self.max_message_bytes;
+        let limit = self.limit;
         let mut response = Response::upgrade(move |upgraded: Upgraded| {
-            let socket = WebSocket::new(upgraded, max);
+            let mut socket = WebSocket::new(upgraded, max);
+            socket.bucket = Bucket::new(limit);
             let sender = socket.sender();
             callback(socket);
             sender.shutdown();
@@ -164,6 +239,7 @@ pub struct WebSocket {
     sender: WebSocketSender,
     partial: Option<(OpCode, Vec<u8>)>,
     max_message_bytes: usize,
+    bucket: Bucket,
     done: bool,
 }
 
@@ -183,6 +259,7 @@ impl WebSocket {
             },
             partial: None,
             max_message_bytes,
+            bucket: Bucket::new(RateLimit::new()),
             done: false,
         }
     }
@@ -191,8 +268,10 @@ impl WebSocket {
     ///
     /// Pings are answered before they are returned. A protocol error, an
     /// oversized message, or bad UTF-8 sends the matching close frame and
-    /// returns the error; after that, `recv` returns `None`. A read that
-    /// waits past the server's idle timeout returns [`Error::Timeout`].
+    /// returns the error; after that, `recv` returns `None`. A peer over its
+    /// rate limit is closed the same way, with [`close_code::POLICY`]. A
+    /// read that waits past the server's idle timeout returns
+    /// [`Error::Timeout`].
     pub fn recv(&mut self) -> Option<Result<Message, Error>> {
         if self.done {
             return None;
@@ -206,6 +285,10 @@ impl WebSocket {
                 }
                 Err(error) => return Some(Err(self.fail(error))),
             };
+            if !self.bucket.take() {
+                let error = Error::malformed("WebSocket peer sent frames faster than its rate limit");
+                return Some(Err(self.close_with(error, Some(close_code::POLICY))));
+            }
             match frame.opcode {
                 OpCode::Ping => {
                     let _ = self.sender.write(&Frame::new(OpCode::Pong, frame.payload.clone()));
@@ -281,6 +364,12 @@ impl WebSocket {
             Error::Malformed(_) => Some(close_code::PROTOCOL),
             _ => None,
         };
+        self.close_with(error, code)
+    }
+
+    /// Send a close frame with `code`, if any, end the socket, and hand
+    /// `error` back.
+    fn close_with(&mut self, error: Error, code: Option<u16>) -> Error {
         if let Some(code) = code {
             let _ = self.sender.write_close(close_payload(code, ""));
         }
@@ -611,6 +700,30 @@ mod tests {
                 Frame::new(OpCode::Close, close_payload(1001, "restart")),
             ]
         );
+    }
+
+    #[test]
+    fn floods_close_with_1008() {
+        let frames: Vec<Frame> = (0..5).map(|_| Frame::new(OpCode::Ping, Vec::new())).collect();
+        let (mut ws, out) = socket(client(&frames), 1024);
+        ws.bucket = Bucket::new(RateLimit { per_second: 1, burst: 3 });
+        for _ in 0..3 {
+            assert_eq!(ws.recv().unwrap().unwrap(), Message::Ping(Vec::new()));
+        }
+        let error = ws.recv().unwrap().unwrap_err();
+        assert!(error.to_string().contains("rate limit"));
+        assert!(ws.recv().is_none());
+        let sent = written(&out);
+        assert_eq!(sent.last().unwrap(), &Frame::new(OpCode::Close, vec![0x03, 0xF0]));
+    }
+
+    #[test]
+    fn the_bucket_refills_over_time() {
+        let mut bucket = Bucket::new(RateLimit { per_second: 1000, burst: 1 });
+        assert!(bucket.take());
+        assert!(!bucket.take());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(bucket.take());
     }
 
     #[test]
