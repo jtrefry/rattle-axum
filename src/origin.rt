@@ -3,7 +3,7 @@
 
 //! Cross-site request checks from standard browser headers.
 
-use http::{Method, Request};
+use http::{HeaderMap, Method, Request};
 
 /// Whether `request` may change state: a safe method, or headers that show it
 /// came from this origin or from no page at all.
@@ -11,7 +11,13 @@ pub fn same_origin(request: &Request) -> bool {
     if matches!(request.method(), Method::Get | Method::Head | Method::Options) {
         return true;
     }
-    let headers = request.headers();
+    same_origin_headers(request.headers())
+}
+
+/// Whether the browser headers show a request from this origin or from no
+/// page at all, whatever its method. A WebSocket handshake is a `GET`, so it
+/// is checked with this.
+pub(crate) fn same_origin_headers(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         let site = site.trim();
         if !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")) {
@@ -38,7 +44,7 @@ pub fn same_origin(request: &Request) -> bool {
 mod tests {
     use super::*;
     use crate::Router;
-    use http::{HeaderMap, StatusCode, Uri, Version};
+    use http::{StatusCode, Uri, Version};
 
     fn request(method: Method, pairs: &[(&str, &str)]) -> Request {
         let mut headers = HeaderMap::new();
