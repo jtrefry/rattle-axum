@@ -4,7 +4,7 @@
 //! Accept connections and serve a router.
 
 use std::io::{self, BufReader, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use http::{
     read_request, write_response, write_response_head, write_streaming_response, Error, Framing,
-    Limits, Method, Request, Response, StatusCode, Version,
+    Limits, Method, Request, Response, StatusCode, Upgraded, Version,
 };
 
 use crate::request_id::{request_id, REQUEST_ID_HEADER};
@@ -27,17 +27,24 @@ pub struct ServeConfig {
     /// Deadline for reading one whole request, also the longest idle wait
     /// between keep-alive requests, and the write timeout.
     pub timeout: Duration,
-    /// Most connections served at once. Extra connections get `503`.
+    /// Most connections served at once, open WebSockets included. Extra
+    /// connections get `503`.
     pub max_connections: usize,
+    /// Longest wait for the next frame on an open WebSocket. A socket that
+    /// stays quiet longer gets [`Error::Timeout`] from `recv`, so clients
+    /// should send a heartbeat more often than this.
+    pub websocket_idle: Duration,
 }
 
 impl ServeConfig {
-    /// Default caps, a 30 second timeout, and 256 connections.
+    /// Default caps, a 30 second timeout, 256 connections, and a 60 second
+    /// WebSocket idle limit.
     pub fn new() -> ServeConfig {
         ServeConfig {
             limits: Limits::new(),
             timeout: Duration::from_secs(30),
             max_connections: 256,
+            websocket_idle: Duration::from_secs(60),
         }
     }
 }
@@ -91,6 +98,8 @@ where
 /// checks `stop` every 20 ms and wakes the accept with a loopback connection.
 /// After `stop`, open connections finish their current request and close,
 /// and this call waits up to `config.timeout` for them before it returns.
+/// An open WebSocket is not cut off by `stop`; the app closes it, or it ends
+/// at its idle limit.
 pub fn serve_until_with<S>(
     listener: TcpListener,
     router: Router<S>,
@@ -157,19 +166,23 @@ fn reject_busy(mut stream: TcpStream, timeout: Duration) {
 
 /// Reader that fails once a request deadline passes. Each read waits at most
 /// until the deadline, so a peer that trickles bytes cannot hold a
-/// connection past one timeout.
+/// connection past one timeout. After an upgrade there is no deadline, and
+/// the socket's own read timeout bounds each wait.
 struct DeadlineReader {
     stream: TcpStream,
-    ends: Instant,
+    ends: Option<Instant>,
 }
 
 impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(ends) = self.ends else {
+            return self.stream.read(buf);
+        };
         let now = Instant::now();
-        if now >= self.ends {
+        if now >= ends {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline passed"));
         }
-        self.stream.set_read_timeout(Some(self.ends - now))?;
+        self.stream.set_read_timeout(Some(ends - now))?;
         self.stream.read(buf)
     }
 }
@@ -187,10 +200,10 @@ where
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(DeadlineReader {
         stream,
-        ends: Instant::now() + config.timeout,
+        ends: Some(Instant::now() + config.timeout),
     });
     loop {
-        reader.get_mut().ends = Instant::now() + config.timeout;
+        reader.get_mut().ends = Some(Instant::now() + config.timeout);
         match read_request(&mut reader, &config.limits) {
             Ok(mut request) => {
                 let started = Instant::now();
@@ -198,6 +211,11 @@ where
                 request.set_header(REQUEST_ID_HEADER, &id);
                 let mut response = router.call(&request);
                 let is_head = *request.method() == Method::Head;
+                if response.is_upgrade() {
+                    response.set_header(REQUEST_ID_HEADER, &id);
+                    log_request(&id, &request, &response, started);
+                    return hand_over(reader, writer, response, config);
+                }
                 // HTTP/1.0 cannot read chunks, so a stream to it ends by close.
                 let framing = if request.version() == Version::Http10 {
                     Framing::UntilClose
@@ -235,6 +253,26 @@ where
             }
         }
     }
+    Ok(())
+}
+
+/// Write the `101` head, then give the connection to the upgrade handler.
+fn hand_over(
+    mut reader: BufReader<DeadlineReader>,
+    mut writer: TcpStream,
+    mut response: Response,
+    config: ServeConfig,
+) -> Result<(), Error> {
+    let Some(on_upgrade) = response.take_upgrade() else {
+        return Ok(());
+    };
+    write_response(&mut writer, &response)?;
+    reader.get_mut().ends = None;
+    reader.get_ref().stream.set_read_timeout(Some(config.websocket_idle))?;
+    let closer = writer.try_clone()?;
+    on_upgrade.run(Upgraded::new(reader, writer, move || {
+        let _ = closer.shutdown(Shutdown::Both);
+    }));
     Ok(())
 }
 
@@ -577,5 +615,100 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(body.contains("Connection: close\r\n"));
         handle.join().unwrap();
+    }
+
+    fn echo(ws: crate::ws::WebSocketUpgrade) -> Response {
+        ws.on_upgrade(|mut socket| {
+            let pusher = socket.sender();
+            thread::spawn(move || {
+                let _ = pusher.send(crate::ws::Message::Text("pushed".to_string()));
+            });
+            while let Some(Ok(message)) = socket.recv() {
+                if let crate::ws::Message::Text(text) = message {
+                    let _ = socket.send(crate::ws::Message::Text(format!("echo {text}")));
+                }
+            }
+        })
+    }
+
+    fn open_socket(port: u16) -> (TcpStream, BufReader<TcpStream>) {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let hello = client_frame(http::ws::OpCode::Text, b"hi");
+        let mut request = b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
+        request.extend_from_slice(&hello);
+        client.write_all(&request).unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"), "{head}");
+        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        assert!(head.contains("Connection: Upgrade\r\n"));
+        assert!(!head.contains("Content-Length"));
+        (client, reader)
+    }
+
+    fn client_frame(opcode: http::ws::OpCode, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        http::ws::write_frame(&mut out, &http::ws::Frame::new(opcode, payload.to_vec()), Some([1, 2, 3, 4])).unwrap();
+        out
+    }
+
+    fn start(router: Router, config: ServeConfig) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            serve_with(listener, router, config).unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        port
+    }
+
+    #[test]
+    fn websockets_echo_push_and_close() {
+        let port = start(Router::new().get("/live", echo), ServeConfig::new());
+        let (mut client, mut reader) = open_socket(port);
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let frame = http::ws::read_frame(&mut reader, 1024, false).unwrap();
+            texts.push(String::from_utf8(frame.payload).unwrap());
+        }
+        texts.sort();
+        assert_eq!(texts, vec!["echo hi".to_string(), "pushed".to_string()]);
+        client.write_all(&client_frame(http::ws::OpCode::Close, &[0x03, 0xE8])).unwrap();
+        let close = http::ws::read_frame(&mut reader, 1024, false).unwrap();
+        assert_eq!(close.opcode, http::ws::OpCode::Close);
+        assert_eq!(close.payload, vec![0x03, 0xE8]);
+        let mut rest = Vec::new();
+        let _ = reader.read_to_end(&mut rest);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn quiet_websockets_end_at_the_idle_limit() {
+        let mut config = ServeConfig::new();
+        config.websocket_idle = Duration::from_millis(200);
+        let port = start(Router::new().get("/live", echo), config);
+        let started = Instant::now();
+        let (_client, mut reader) = open_socket(port);
+        let mut rest = Vec::new();
+        let _ = reader.read_to_end(&mut rest);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn plain_requests_to_a_socket_route_get_426() {
+        let body = exchange(
+            Router::new().get("/live", echo),
+            b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(body.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
     }
 }

@@ -4,7 +4,8 @@
 //! Axum-shaped router, handlers, extractors, responses, and `serve`.
 //!
 //! Build a [`Router`], attach routes with [`Router::get`], share state with
-//! [`Router::with_state`], and start the server with [`serve`].
+//! [`Router::with_state`], and start the server with [`serve`]. Take a
+//! [`ws::WebSocketUpgrade`] in a handler to open a WebSocket.
 
 #![dialect(Rust)]
 
@@ -19,6 +20,7 @@ mod request_id;
 mod response;
 mod router;
 mod serve;
+pub mod ws;
 
 pub use bearer::{bearer_token, path_protected, token_allowed};
 pub use extract::{FromRequest, Json, Params, Path, Query, State};

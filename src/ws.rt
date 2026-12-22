@@ -1,0 +1,623 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! WebSocket upgrade extractor and socket, after `axum::extract::ws`.
+//!
+//! ```ignore
+//! fn live(ws: WebSocketUpgrade) -> Response {
+//!     ws.on_upgrade(|mut socket| {
+//!         while let Some(Ok(message)) = socket.recv() {
+//!             if let Message::Text(text) = message {
+//!                 let _ = socket.send(Message::Text(text));
+//!             }
+//!         }
+//!     })
+//! }
+//! ```
+//!
+//! Each socket runs on its connection's thread until the callback returns.
+//! To push from other threads, such as a game loop, clone a
+//! [`WebSocketSender`] from [`WebSocket::sender`].
+
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use http::ws::{is_websocket_key, read_frame, websocket_accept, write_frame, Frame, OpCode};
+use http::{Error, Method, Request, Response, StatusCode, Upgraded, Version};
+
+use crate::extract::{FromRequest, Params};
+use crate::origin::same_origin_headers;
+use crate::response::error_response;
+
+/// Default cap on one whole message, after its fragments are joined.
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Close codes from RFC 6455.
+pub mod close_code {
+    /// The purpose of the connection is done.
+    pub const NORMAL: u16 = 1000;
+    /// The server is going away, such as for a restart.
+    pub const AWAY: u16 = 1001;
+    /// The peer broke the protocol.
+    pub const PROTOCOL: u16 = 1002;
+    /// A text message was not UTF-8.
+    pub const INVALID: u16 = 1007;
+    /// The message broke a policy, such as a failed sign-in.
+    pub const POLICY: u16 = 1008;
+    /// A message was over the size cap.
+    pub const SIZE: u16 = 1009;
+    /// The server hit an error.
+    pub const ERROR: u16 = 1011;
+}
+
+/// Close code and reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseFrame {
+    /// Close code, such as [`close_code::NORMAL`].
+    pub code: u16,
+    /// Short UTF-8 reason, at most 123 bytes.
+    pub reason: String,
+}
+
+/// One WebSocket message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// UTF-8 text.
+    Text(String),
+    /// Bytes.
+    Binary(Vec<u8>),
+    /// A ping. The socket has already answered it with a pong.
+    Ping(Vec<u8>),
+    /// A pong.
+    Pong(Vec<u8>),
+    /// The close handshake. After the peer's close, [`WebSocket::recv`]
+    /// returns `None`.
+    Close(Option<CloseFrame>),
+}
+
+/// Extractor for a WebSocket opening handshake.
+///
+/// It needs `GET` over HTTP/1.1 with `Connection: Upgrade`, `Upgrade:
+/// websocket`, `Sec-WebSocket-Version: 13`, and a valid key. Browsers do not
+/// apply CORS to WebSockets, so a page on another site could open one with
+/// the player's cookies. To stop that, a browser `Origin` must match `Host`,
+/// or the request gets `403`. A client that sends no `Origin` is not a
+/// browser page and may connect.
+pub struct WebSocketUpgrade {
+    accept: String,
+    max_message_bytes: usize,
+}
+
+impl<S> FromRequest<S> for WebSocketUpgrade {
+    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<WebSocketUpgrade, Response> {
+        if *request.method() != Method::Get {
+            return Err(error_response(StatusCode::METHOD_NOT_ALLOWED, "a WebSocket opens with GET"));
+        }
+        let headers = request.headers();
+        let upgrading = request.version() == Version::Http11
+            && has_token(headers.get("connection"), "upgrade")
+            && has_token(headers.get("upgrade"), "websocket");
+        if !upgrading {
+            let mut response = error_response(
+                StatusCode::UPGRADE_REQUIRED,
+                "expected an HTTP/1.1 request with Connection: Upgrade and Upgrade: websocket",
+            );
+            response.set_header("Upgrade", "websocket");
+            return Err(response);
+        }
+        if headers.get("sec-websocket-version").map(str::trim) != Some("13") {
+            let mut response =
+                error_response(StatusCode::UPGRADE_REQUIRED, "expected Sec-WebSocket-Version: 13");
+            response.set_header("Sec-WebSocket-Version", "13");
+            return Err(response);
+        }
+        let key = headers.get("sec-websocket-key").unwrap_or("");
+        if !is_websocket_key(key) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "expected Sec-WebSocket-Key: base64 of 16 random bytes",
+            ));
+        }
+        if !same_origin_headers(headers) {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "WebSocket Origin does not match Host",
+            ));
+        }
+        Ok(WebSocketUpgrade {
+            accept: websocket_accept(key),
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+        })
+    }
+}
+
+impl WebSocketUpgrade {
+    /// Cap one whole message at `bytes`. A larger message closes the socket
+    /// with [`close_code::SIZE`]. The default is 64 KiB.
+    pub fn max_message_size(mut self, bytes: usize) -> WebSocketUpgrade {
+        self.max_message_bytes = bytes;
+        self
+    }
+
+    /// Answer `101` and run `callback` on the socket once the head is sent.
+    /// The connection closes when `callback` returns.
+    pub fn on_upgrade(self, callback: impl FnOnce(WebSocket) + Send + 'static) -> Response {
+        let max = self.max_message_bytes;
+        let mut response = Response::upgrade(move |upgraded: Upgraded| {
+            let socket = WebSocket::new(upgraded, max);
+            let sender = socket.sender();
+            callback(socket);
+            sender.shutdown();
+        });
+        response.set_header("Upgrade", "websocket");
+        response.set_header("Connection", "Upgrade");
+        response.set_header("Sec-WebSocket-Accept", &self.accept);
+        response
+    }
+}
+
+/// An open WebSocket. Read with [`WebSocket::recv`], write with
+/// [`WebSocket::send`].
+pub struct WebSocket {
+    reader: Box<dyn BufRead + Send>,
+    sender: WebSocketSender,
+    partial: Option<(OpCode, Vec<u8>)>,
+    max_message_bytes: usize,
+    done: bool,
+}
+
+impl WebSocket {
+    /// Wrap an upgraded connection. The server does this in
+    /// [`WebSocketUpgrade::on_upgrade`]; tests may call it directly.
+    pub fn new(upgraded: Upgraded, max_message_bytes: usize) -> WebSocket {
+        let (reader, writer, closer) = upgraded.into_parts();
+        WebSocket {
+            reader,
+            sender: WebSocketSender {
+                inner: Arc::new(SenderInner {
+                    writer: Mutex::new(writer),
+                    closer: Mutex::new(closer),
+                    close_sent: AtomicBool::new(false),
+                }),
+            },
+            partial: None,
+            max_message_bytes,
+            done: false,
+        }
+    }
+
+    /// Next message, or `None` once the socket has closed.
+    ///
+    /// Pings are answered before they are returned. A protocol error, an
+    /// oversized message, or bad UTF-8 sends the matching close frame and
+    /// returns the error; after that, `recv` returns `None`. A read that
+    /// waits past the server's idle timeout returns [`Error::Timeout`].
+    pub fn recv(&mut self) -> Option<Result<Message, Error>> {
+        if self.done {
+            return None;
+        }
+        loop {
+            let frame = match read_frame(&mut self.reader, self.max_message_bytes, true) {
+                Ok(frame) => frame,
+                Err(Error::UnexpectedEof) => {
+                    self.finish();
+                    return None;
+                }
+                Err(error) => return Some(Err(self.fail(error))),
+            };
+            match frame.opcode {
+                OpCode::Ping => {
+                    let _ = self.sender.write(&Frame::new(OpCode::Pong, frame.payload.clone()));
+                    return Some(Ok(Message::Ping(frame.payload)));
+                }
+                OpCode::Pong => return Some(Ok(Message::Pong(frame.payload))),
+                OpCode::Close => return Some(self.peer_closed(&frame.payload)),
+                OpCode::Text | OpCode::Binary => {
+                    if self.partial.is_some() {
+                        return Some(Err(self.fail(Error::malformed("WebSocket message started inside another"))));
+                    }
+                    if frame.fin {
+                        return Some(self.message(frame.opcode, frame.payload));
+                    }
+                    self.partial = Some((frame.opcode, frame.payload));
+                }
+                OpCode::Continuation => {
+                    let Some((opcode, mut joined)) = self.partial.take() else {
+                        return Some(Err(self.fail(Error::malformed("WebSocket continuation without a message"))));
+                    };
+                    if joined.len() + frame.payload.len() > self.max_message_bytes {
+                        return Some(Err(self.fail(Error::BodyTooLarge)));
+                    }
+                    joined.extend_from_slice(&frame.payload);
+                    if frame.fin {
+                        return Some(self.message(opcode, joined));
+                    }
+                    self.partial = Some((opcode, joined));
+                }
+            }
+        }
+    }
+
+    /// Send one message.
+    pub fn send(&mut self, message: Message) -> Result<(), Error> {
+        self.sender.send(message)
+    }
+
+    /// A handle that sends on this socket from any thread.
+    pub fn sender(&self) -> WebSocketSender {
+        self.sender.clone()
+    }
+
+    fn message(&mut self, opcode: OpCode, payload: Vec<u8>) -> Result<Message, Error> {
+        if opcode == OpCode::Binary {
+            return Ok(Message::Binary(payload));
+        }
+        match String::from_utf8(payload) {
+            Ok(text) => Ok(Message::Text(text)),
+            Err(_) => Err(self.fail(Error::malformed("WebSocket text is not UTF-8"))),
+        }
+    }
+
+    fn peer_closed(&mut self, payload: &[u8]) -> Result<Message, Error> {
+        let frame = match parse_close(payload) {
+            Ok(frame) => frame,
+            Err(error) => return Err(self.fail(error)),
+        };
+        let reply = match &frame {
+            Some(frame) => close_payload(frame.code, ""),
+            None => Vec::new(),
+        };
+        let _ = self.sender.write_close(reply);
+        self.finish();
+        Ok(Message::Close(frame))
+    }
+
+    /// Close with the code that matches `error`, then hand `error` back.
+    fn fail(&mut self, error: Error) -> Error {
+        let code = match &error {
+            Error::BodyTooLarge => Some(close_code::SIZE),
+            Error::Malformed(why) if why.contains("UTF-8") => Some(close_code::INVALID),
+            Error::Malformed(_) => Some(close_code::PROTOCOL),
+            _ => None,
+        };
+        if let Some(code) = code {
+            let _ = self.sender.write_close(close_payload(code, ""));
+        }
+        self.finish();
+        error
+    }
+
+    fn finish(&mut self) {
+        self.done = true;
+        self.partial = None;
+        self.sender.shutdown();
+    }
+}
+
+/// Sends on a [`WebSocket`] from any thread. Cloning is cheap, and every
+/// clone writes to the same socket, one whole frame at a time.
+#[derive(Clone)]
+pub struct WebSocketSender {
+    inner: Arc<SenderInner>,
+}
+
+struct SenderInner {
+    writer: Mutex<Box<dyn Write + Send>>,
+    closer: Mutex<Box<dyn FnMut() + Send>>,
+    close_sent: AtomicBool,
+}
+
+impl WebSocketSender {
+    /// Send one message. After a close frame has gone out, sends fail.
+    /// A `Close` message starts the close handshake: the peer answers, and
+    /// the socket's `recv` then returns `None`.
+    pub fn send(&self, message: Message) -> Result<(), Error> {
+        match message {
+            Message::Text(text) => self.write(&Frame::new(OpCode::Text, text.into_bytes())),
+            Message::Binary(bytes) => self.write(&Frame::new(OpCode::Binary, bytes)),
+            Message::Ping(bytes) => self.write(&Frame::new(OpCode::Ping, bytes)),
+            Message::Pong(bytes) => self.write(&Frame::new(OpCode::Pong, bytes)),
+            Message::Close(frame) => {
+                let payload = match frame {
+                    Some(frame) => close_payload(frame.code, &frame.reason),
+                    None => Vec::new(),
+                };
+                self.write_close(payload)
+            }
+        }
+    }
+
+    /// Send a close frame with `code` and `reason`.
+    pub fn close(&self, code: u16, reason: &str) -> Result<(), Error> {
+        self.write_close(close_payload(code, reason))
+    }
+
+    /// Drop the connection at once, without the close handshake. A blocked
+    /// `recv` wakes and returns `None`.
+    pub fn shutdown(&self) {
+        if let Ok(mut closer) = self.inner.closer.lock() {
+            (*closer)();
+        }
+    }
+
+    /// Whether a close frame has gone out.
+    pub fn is_closed(&self) -> bool {
+        self.inner.close_sent.load(Ordering::SeqCst)
+    }
+
+    fn write(&self, frame: &Frame) -> Result<(), Error> {
+        let mut writer = self.inner.writer.lock().map_err(|_| lock_error())?;
+        if self.inner.close_sent.load(Ordering::SeqCst) {
+            return Err(Error::Io(io::Error::new(io::ErrorKind::NotConnected, "WebSocket is closed")));
+        }
+        write_frame(&mut *writer, frame, None)
+    }
+
+    fn write_close(&self, payload: Vec<u8>) -> Result<(), Error> {
+        let mut writer = self.inner.writer.lock().map_err(|_| lock_error())?;
+        if self.inner.close_sent.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        write_frame(&mut *writer, &Frame::new(OpCode::Close, payload), None)
+    }
+}
+
+fn lock_error() -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::Other, "WebSocket writer lock is poisoned"))
+}
+
+fn has_token(value: Option<&str>, token: &str) -> bool {
+    value.is_some_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token)))
+}
+
+/// Close payload: the code, then a reason cut at a character boundary to
+/// fit a control frame.
+fn close_payload(code: u16, reason: &str) -> Vec<u8> {
+    let mut end = reason.len().min(123);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut payload = code.to_be_bytes().to_vec();
+    payload.extend_from_slice(&reason.as_bytes()[..end]);
+    payload
+}
+
+fn parse_close(payload: &[u8]) -> Result<Option<CloseFrame>, Error> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    if payload.len() < 2 {
+        return Err(Error::malformed("WebSocket close payload is one byte"));
+    }
+    let code = u16::from_be_bytes([payload[0], payload[1]]);
+    let allowed = matches!(code, 1000..=1003 | 1007..=1011 | 3000..=4999);
+    if !allowed {
+        return Err(Error::malformed("WebSocket close code is reserved"));
+    }
+    match String::from_utf8(payload[2..].to_vec()) {
+        Ok(reason) => Ok(Some(CloseFrame { code, reason })),
+        Err(_) => Err(Error::malformed("WebSocket close reason is not UTF-8")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IntoResponse, Router};
+    use http::{HeaderMap, Uri};
+    use std::io::Cursor;
+
+    const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    fn handshake(pairs: &[(&str, &str)]) -> Request {
+        let mut headers = HeaderMap::new();
+        headers.append("Host", "app.test").unwrap();
+        for (name, value) in pairs {
+            headers.append(*name, *value).unwrap();
+        }
+        Request::new(Method::Get, Uri::parse("/live").unwrap(), Version::Http11, headers, Vec::new())
+    }
+
+    fn browser() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("Connection", "keep-alive, Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", KEY),
+            ("Origin", "https://app.test"),
+        ]
+    }
+
+    fn extract(request: &Request) -> Result<WebSocketUpgrade, Response> {
+        <WebSocketUpgrade as FromRequest<()>>::from_request(request, &Vec::new(), &())
+    }
+
+    fn live(ws: WebSocketUpgrade) -> Response {
+        ws.on_upgrade(|_socket| {})
+    }
+
+    #[test]
+    fn accepts_a_browser_handshake() {
+        let router = Router::new().get("/live", live);
+        let response = router.call(&handshake(&browser()));
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert!(response.is_upgrade());
+        assert_eq!(response.headers().get("sec-websocket-accept"), Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        assert_eq!(response.headers().get("upgrade"), Some("websocket"));
+    }
+
+    #[test]
+    fn plain_gets_get_426() {
+        let response = extract(&handshake(&[])).err().unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(response.headers().get("upgrade"), Some("websocket"));
+    }
+
+    #[test]
+    fn other_versions_get_426_with_the_version() {
+        let mut pairs = browser();
+        pairs[2] = ("Sec-WebSocket-Version", "8");
+        let response = extract(&handshake(&pairs)).err().unwrap();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(response.headers().get("sec-websocket-version"), Some("13"));
+    }
+
+    #[test]
+    fn bad_keys_get_400() {
+        let mut pairs = browser();
+        pairs[3] = ("Sec-WebSocket-Key", "short");
+        assert_eq!(extract(&handshake(&pairs)).err().unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn cross_site_pages_get_403() {
+        let mut pairs = browser();
+        pairs[4] = ("Origin", "https://evil.test");
+        assert_eq!(extract(&handshake(&pairs)).err().unwrap().status(), StatusCode::FORBIDDEN);
+        let mut site = browser();
+        site.push(("Sec-Fetch-Site", "cross-site"));
+        assert_eq!(extract(&handshake(&site)).err().unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn clients_without_an_origin_may_connect() {
+        let pairs: Vec<_> = browser().into_iter().filter(|(name, _)| *name != "Origin").collect();
+        assert!(extract(&handshake(&pairs)).is_ok());
+    }
+
+    #[test]
+    fn posts_get_405() {
+        let mut request = handshake(&browser());
+        request = Request::new(Method::Post, request.uri().clone(), Version::Http11, request.headers().clone(), Vec::new());
+        let response = extract(&request).err().unwrap().into_response();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// Masked client frames, as a browser sends them.
+    fn client(frames: &[Frame]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for frame in frames {
+            write_frame(&mut out, frame, Some([9, 8, 7, 6])).unwrap();
+        }
+        out
+    }
+
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A socket over `input`, and the bytes it writes back.
+    fn socket(input: Vec<u8>, max: usize) -> (WebSocket, Arc<Mutex<Vec<u8>>>) {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let upgraded = Upgraded::new(Cursor::new(input), Shared(Arc::clone(&out)), || {});
+        (WebSocket::new(upgraded, max), out)
+    }
+
+    fn written(out: &Arc<Mutex<Vec<u8>>>) -> Vec<Frame> {
+        let bytes = out.lock().unwrap().clone();
+        let mut cursor = Cursor::new(bytes);
+        let mut frames = Vec::new();
+        while let Ok(frame) = read_frame(&mut cursor, 1 << 20, false) {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn joins_fragments_and_answers_pings_between_them() {
+        let input = client(&[
+            Frame { fin: false, opcode: OpCode::Text, payload: b"hel".to_vec() },
+            Frame::new(OpCode::Ping, b"p".to_vec()),
+            Frame { fin: true, opcode: OpCode::Continuation, payload: b"lo".to_vec() },
+            Frame::new(OpCode::Binary, vec![1, 2]),
+        ]);
+        let (mut ws, out) = socket(input, 1024);
+        assert_eq!(ws.recv().unwrap().unwrap(), Message::Ping(b"p".to_vec()));
+        assert_eq!(ws.recv().unwrap().unwrap(), Message::Text("hello".to_string()));
+        assert_eq!(ws.recv().unwrap().unwrap(), Message::Binary(vec![1, 2]));
+        assert!(ws.recv().is_none());
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Pong, b"p".to_vec())]);
+    }
+
+    #[test]
+    fn answers_a_close_and_then_ends() {
+        let input = client(&[Frame::new(OpCode::Close, close_payload(1000, "bye"))]);
+        let (mut ws, out) = socket(input, 1024);
+        let close = ws.recv().unwrap().unwrap();
+        assert_eq!(close, Message::Close(Some(CloseFrame { code: 1000, reason: "bye".to_string() })));
+        assert!(ws.recv().is_none());
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Close, vec![0x03, 0xE8])]);
+        assert!(ws.send(Message::Text("late".to_string())).is_err());
+    }
+
+    #[test]
+    fn oversized_messages_close_with_1009() {
+        let input = client(&[
+            Frame { fin: false, opcode: OpCode::Binary, payload: vec![0; 6] },
+            Frame { fin: true, opcode: OpCode::Continuation, payload: vec![0; 6] },
+        ]);
+        let (mut ws, out) = socket(input, 10);
+        assert!(matches!(ws.recv().unwrap(), Err(Error::BodyTooLarge)));
+        assert!(ws.recv().is_none());
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Close, vec![0x03, 0xF1])]);
+    }
+
+    #[test]
+    fn bad_utf8_closes_with_1007() {
+        let input = client(&[Frame::new(OpCode::Text, vec![0xFF])]);
+        let (mut ws, out) = socket(input, 1024);
+        assert!(ws.recv().unwrap().is_err());
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Close, vec![0x03, 0xEF])]);
+    }
+
+    #[test]
+    fn unmasked_and_stray_frames_close_with_1002() {
+        let (mut ws, out) = socket(vec![0x81, 0x00], 1024);
+        assert!(ws.recv().unwrap().is_err());
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Close, vec![0x03, 0xEA])]);
+        let stray = client(&[Frame::new(OpCode::Continuation, b"x".to_vec())]);
+        let (mut ws, _out) = socket(stray, 1024);
+        assert!(ws.recv().unwrap().is_err());
+        let reserved = client(&[Frame::new(OpCode::Close, vec![0x03, 0xED])]);
+        let (mut ws, _out) = socket(reserved, 1024);
+        assert!(ws.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn senders_share_the_socket_and_stop_after_close() {
+        let (ws, out) = socket(Vec::new(), 1024);
+        let sender = ws.sender();
+        let other = sender.clone();
+        sender.send(Message::Text("a".to_string())).unwrap();
+        other.send(Message::Binary(vec![2])).unwrap();
+        other.close(close_code::AWAY, "restart").unwrap();
+        assert!(sender.is_closed());
+        assert!(sender.send(Message::Text("b".to_string())).is_err());
+        assert_eq!(
+            written(&out),
+            vec![
+                Frame::new(OpCode::Text, b"a".to_vec()),
+                Frame::new(OpCode::Binary, vec![2]),
+                Frame::new(OpCode::Close, close_payload(1001, "restart")),
+            ]
+        );
+    }
+
+    #[test]
+    fn close_reasons_fit_a_control_frame() {
+        let long = "é".repeat(100);
+        let payload = close_payload(1000, &long);
+        assert!(payload.len() <= 125);
+        assert!(String::from_utf8(payload[2..].to_vec()).is_ok());
+    }
+}
