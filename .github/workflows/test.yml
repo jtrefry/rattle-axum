@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-http
-          ref: 7ddea199548586b26466d80f89e55d6181e41c4d
+          ref: 8e536ffa8cce89205ba200cca49e126529b7955d
           path: rattle-http
 
       - name: Check out rattle-json

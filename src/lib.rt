@@ -43,7 +43,7 @@ pub use extract::{FromCaptures, FromRequest, Json, Path, Query, State};
 pub use form::{form_field, Cookies, Form, FromField, FromForm};
 pub use handler::{found, Caller, Found, Handler, Ready, StartsWithCaller};
 pub use http;
-pub use http::{log, pause, print, spawn, unix_time, Moment, Mutex, MutexGuard};
+pub use http::{log, pause, print, spawn, unix_time, Moment, Mutex, MutexGuard, Watched};
 pub use json;
 pub use json::Dict;
 pub use operation::Operation;

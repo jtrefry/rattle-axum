@@ -137,6 +137,7 @@ These standard items may panic, so an app with `#![never_panics]` cannot use the
 | Instead of | Use |
 |---|---|
 | `Mutex` | `axum::Mutex`, whose `lock()` returns the guard itself |
+| `Condvar`, `mpsc::channel` | `axum::Watched` |
 | `thread::spawn` | `axum::spawn` |
 | `env::args` | `axum::argument(1)` |
 | `println!`, `eprintln!` | `axum::print`, `axum::log` |
