@@ -21,6 +21,7 @@ This slice covers:
 - Extractors `State`, `Path<String>`, `Path<Params>`, `Query`, `Json<T>`, `HeaderMap`, `Method`, and `Uri`, through the `FromRequest` trait
 - `IntoResponse` for text, `Json<T>` of any `ToJson` type, status codes, `(StatusCode, R)`, `Result<T, E>`, and `Response`, including streamed responses
 - `HttpError`, the error a handler returns: `HttpError::not_found("no such task")` answers `404` with `{"error":"no such task"}`
+- `.messages::<Takes, Sends>()`, to describe what a WebSocket route takes and sends
 - `with`, to set a cookie or a header on a typed reply
 - `run`, which checks the router, listens, and stops cleanly on `SIGINT` or `SIGTERM`. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`
 - `serve`, `serve_with`, `serve_until`, and `serve_until_with`. `serve_until` returns after `stop` is set.

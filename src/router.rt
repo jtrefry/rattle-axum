@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use http::{Method, Request, Response, StatusCode};
-use json::Types;
+use json::{Schema, Types};
 
 use crate::bearer::{bearer_token, path_protected, token_allowed};
 use crate::handler::{IntoHandler, SharedHandler};
@@ -123,6 +123,17 @@ impl<S> Router<S> {
     pub fn doc(mut self, summary: &str) -> Router<S> {
         if let Some(operation) = self.operations.last_mut() {
             operation.summary = summary.to_string();
+        }
+        self
+    }
+
+    /// Say what messages the WebSocket route just added takes and sends, for
+    /// its documentation and its typed client. An enum of structs suits each:
+    /// `.messages::<ToServer, ToBrowser>()`.
+    pub fn messages<Takes: Schema, Sends: Schema>(mut self) -> Router<S> {
+        let both = (Takes::schema(&mut self.types), Sends::schema(&mut self.types));
+        if let Some(operation) = self.operations.last_mut() {
+            operation.messages = Some(both);
         }
         self
     }
