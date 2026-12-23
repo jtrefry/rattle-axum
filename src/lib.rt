@@ -37,7 +37,7 @@ pub use http;
 pub use json;
 pub use operation::Operation;
 pub use request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
-pub use response::{error_response, IntoResponse};
+pub use response::{error_response, with, IntoResponse, JsonText, With};
 pub use router::Router;
 pub use run::run;
 pub use serve::{serve, serve_until, serve_until_with, serve_with, ServeConfig};

@@ -3,6 +3,8 @@
 
 //! Convert handler return values into HTTP responses.
 
+use std::marker::PhantomData;
+
 use http::{Response, StatusCode};
 use json::{Schema, ToJson, Types, Value};
 
@@ -97,6 +99,57 @@ impl<T: ToJson + Schema> IntoResponse for Json<T> {
     }
 }
 
+/// JSON text that is already written, for a program that writes its own, such
+/// as one that sends the same large value many times. `T` is the type it
+/// documents, and nothing checks the text against it: prefer [`Json`].
+pub struct JsonText<T> {
+    text: String,
+    of: PhantomData<fn() -> T>,
+}
+
+impl<T> JsonText<T> {
+    /// Vouch that `text` is the JSON of a `T`.
+    pub fn trusted(text: String) -> JsonText<T> {
+        JsonText { text, of: PhantomData }
+    }
+}
+
+impl<T: Schema> IntoResponse for JsonText<T> {
+    fn into_response(self) -> Response {
+        let mut response = Response::new(StatusCode::OK, self.text.into_bytes());
+        response.set_header("Content-Type", "application/json");
+        response
+    }
+
+    fn describe(operation: &mut Operation, types: &mut Types) {
+        operation.answer = Some(T::schema(types));
+    }
+}
+
+/// A reply with something done to its response, from [`with`].
+pub struct With<R> {
+    reply: R,
+    change: Box<dyn FnOnce(&mut Response)>,
+}
+
+/// `reply`, then `change` on its response, such as to set a cookie. The route
+/// still documents what `reply` is.
+pub fn with<R: IntoResponse>(reply: R, change: impl FnOnce(&mut Response) + 'static) -> With<R> {
+    With { reply, change: Box::new(change) }
+}
+
+impl<R: IntoResponse> IntoResponse for With<R> {
+    fn into_response(self) -> Response {
+        let mut response = self.reply.into_response();
+        (self.change)(&mut response);
+        response
+    }
+
+    fn describe(operation: &mut Operation, types: &mut Types) {
+        R::describe(operation, types);
+    }
+}
+
 /// JSON error body used at the HTTP edge.
 pub fn error_response(status: StatusCode, message: &str) -> Response {
     let value = Value::Object(vec![(
@@ -155,6 +208,14 @@ mod tests {
         assert_eq!(text.body(), b"queued");
         let value = Json(Value::Bool(true)).into_response();
         assert_eq!(value.body(), b"true");
+    }
+
+    #[test]
+    fn a_reply_can_carry_headers() {
+        let reply = with(Json(Created { id: 4 }), |response| response.set_header("X-Extra", "1"));
+        let response = reply.into_response();
+        assert_eq!(response.body(), br#"{"id":4}"#);
+        assert_eq!(response.headers().get("x-extra"), Some("1"));
     }
 
     #[test]
