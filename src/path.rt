@@ -3,6 +3,8 @@
 
 //! Match a route's path against a request's.
 
+use crate::query::unescape;
+
 fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|part| !part.is_empty())
 }
@@ -11,23 +13,36 @@ fn is_capture(part: &str) -> bool {
     part.starts_with('{') && part.ends_with('}')
 }
 
-/// Whether `path` fits `pattern`. `{name}` takes one segment, and empty
-/// segments do not count.
+/// A captured segment, decoded. `None` if it is not UTF-8, or if it hides what
+/// one segment cannot hold: a `/`, a control character, `.`, or `..`. So a
+/// handler that uses it in a file name cannot be led to another folder.
+fn decoded(segment: &str) -> Option<String> {
+    let text = String::from_utf8(unescape(segment, b'+')).ok()?;
+    let hides = text == "." || text == ".." || text.bytes().any(|byte| byte == b'/' || byte < 0x20 || byte == 0x7f);
+    if hides {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Whether `path` fits `pattern`. `{name}` takes one segment that can be
+/// decoded, and empty segments do not count.
 pub fn fits(pattern: &str, path: &str) -> bool {
     let mut segments = parts(path);
     for want in parts(pattern) {
         match segments.next() {
-            Some(got) if is_capture(want) || want == got => {}
+            Some(got) if want == got || (is_capture(want) && decoded(got).is_some()) => {}
             _ => return false,
         }
     }
     segments.next().is_none()
 }
 
-/// What a `path` that fits gives each `{name}`.
+/// What a `path` that fits gives each `{name}`, decoded.
 pub fn captures(pattern: &str, path: &str) -> Vec<String> {
     let both = parts(pattern).zip(parts(path));
-    both.filter(|(want, _)| is_capture(want)).map(|(_, got)| got.to_string()).collect()
+    both.filter(|(want, _)| is_capture(want)).map(|(_, got)| decoded(got).unwrap_or_default()).collect()
 }
 
 /// How many segments `pattern` captures.
@@ -101,6 +116,30 @@ mod tests {
         assert!(!fits("/notes/{id}", "/notes/n1/more"));
         assert_eq!(captures("/a/{b}/c/{d}", "/a/1/c/2"), vec!["1".to_string(), "2".to_string()]);
         assert_eq!(capture_count("/a/{b}/c/{d}"), 2);
+    }
+
+    #[test]
+    fn captures_are_decoded() {
+        for (segment, value) in [
+            ("ada%20lovelace", "ada lovelace"),
+            ("caf%C3%A9", "caf\u{e9}"),
+            ("%3Cscript%3E", "<script>"),
+            ("a+b", "a+b"),
+            ("50%", "50%"),
+            ("%252F", "%2F"),
+            ("a..b", "a..b"),
+        ] {
+            let path = format!("/hello/{segment}");
+            assert!(fits("/hello/{name}", &path), "{segment}");
+            assert_eq!(captures("/hello/{name}", &path), vec![value.to_string()]);
+        }
+    }
+
+    #[test]
+    fn a_capture_cannot_hide_a_path() {
+        for segment in ["%2e%2e%2fetc", "a%2Fb", "..", "%2E%2e", ".", "%00", "a%0Ab", "%7f", "%ff"] {
+            assert!(!fits("/files/{name}", &format!("/files/{segment}")), "{segment}");
+        }
     }
 
     #[test]

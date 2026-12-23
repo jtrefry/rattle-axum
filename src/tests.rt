@@ -155,6 +155,8 @@ fn routes_find_their_handlers() {
     assert_eq!(get("/health"), (200, "ok".to_string()));
     assert_eq!(get("/hello/ada"), (200, "hi ada".to_string()));
     assert_eq!(get("//hello/ada"), (200, "hi ada".to_string()));
+    assert_eq!(get("/hello/ada%20l"), (200, "hi ada l".to_string()));
+    assert_eq!(get("/hello/%2e%2e%2fada").0, 404);
     assert_eq!(get("/sum/2/40"), (200, "42".to_string()));
     assert_eq!(get("/sum/2/x").0, 404);
     assert_eq!(get("/search?q=a+b%21"), (200, "a b! 1".to_string()));

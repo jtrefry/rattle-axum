@@ -24,6 +24,12 @@ pub fn parse_query(query: Option<&str>) -> Vec<(String, String)> {
 /// Decode `+` and `%XX` into bytes, then read them as UTF-8. Invalid UTF-8
 /// becomes U+FFFD.
 fn decode(text: &str) -> String {
+    String::from_utf8_lossy(&unescape(text, b' ')).into_owned()
+}
+
+/// Decode `%XX` into bytes, and `+` into `plus`: a space in a query, and
+/// itself in a path. A `%` without two hex digits stays as it is.
+pub fn unescape(text: &str, plus: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let [byte, after @ ..] = rest {
@@ -36,11 +42,11 @@ fn decode(text: &str) -> String {
                 }
                 _ => out.push(b'%'),
             },
-            (b'+', _) => out.push(b' '),
+            (b'+', _) => out.push(plus),
             _ => out.push(*byte),
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn from_hex(byte: u8) -> Option<u8> {

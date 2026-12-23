@@ -90,7 +90,7 @@ A handler is a function of up to six extractors. They run in order, and the firs
 | Take | To get |
 |---|---|
 | `State<App>` | A clone of the app's state |
-| `Path<T>` | What the path's `{names}` hold: a string, a number, or a tuple of up to three. A value that does not fit gets `404`. |
+| `Path<T>` | What the path's `{names}` hold: a string, a number, or a tuple of up to three. Values arrive decoded. One that does not fit, or that hides a `/` or `..`, gets `404`. |
 | `Query<T>`, `Form<T>` | A struct that derives `FromForm` |
 | `Json<T>` | A type that derives `FromJson` and `Schema`. `415` without `Content-Type: application/json`, `400` for text that is not JSON, `422` with the failing path, such as `$.done: expected a bool` |
 | `Cookies`, `HeaderMap`, `Method`, `Uri` | Those parts of the request |
