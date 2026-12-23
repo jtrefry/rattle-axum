@@ -1,0 +1,88 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! The error a handler returns.
+
+use http::{Response, StatusCode};
+
+use crate::response::{error_response, IntoResponse};
+
+/// A refusal: a status and a message that is safe to show the caller.
+///
+/// Return `Result<Json<T>, HttpError>` from a handler and use `?`. The caller
+/// gets `{"error":"..."}`. Log private details; never put them in the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpError {
+    status: StatusCode,
+    message: String,
+}
+
+impl HttpError {
+    /// Any status. Prefer the named ones below.
+    pub fn new(status: StatusCode, message: &str) -> HttpError {
+        HttpError { status, message: message.to_string() }
+    }
+
+    /// `400`: the request makes no sense.
+    pub fn bad_request(message: &str) -> HttpError {
+        HttpError::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    /// `401`: the caller must sign in.
+    pub fn unauthorized(message: &str) -> HttpError {
+        HttpError::new(StatusCode::UNAUTHORIZED, message)
+    }
+
+    /// `403`: the caller may not do this.
+    pub fn forbidden(message: &str) -> HttpError {
+        HttpError::new(StatusCode::FORBIDDEN, message)
+    }
+
+    /// `404`: there is no such thing.
+    pub fn not_found(message: &str) -> HttpError {
+        HttpError::new(StatusCode::NOT_FOUND, message)
+    }
+
+    /// `409`: it conflicts with what is already there.
+    pub fn conflict(message: &str) -> HttpError {
+        HttpError::new(StatusCode::CONFLICT, message)
+    }
+
+    /// `429`: the caller is asking too much.
+    pub fn too_many(message: &str) -> HttpError {
+        HttpError::new(StatusCode::from_u16(429).unwrap_or(StatusCode::FORBIDDEN), message)
+    }
+
+    /// `500`: this server is at fault.
+    pub fn internal(message: &str) -> HttpError {
+        HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+
+    /// `503`: something this server needs does not answer.
+    pub fn unavailable(message: &str) -> HttpError {
+        HttpError::new(StatusCode::SERVICE_UNAVAILABLE, message)
+    }
+
+    /// The status.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        error_response(self.status, &self.message)
+    }
+}
+
+/// So an extractor can use `?` on a [`HttpError`].
+impl From<HttpError> for Response {
+    fn from(error: HttpError) -> Response {
+        error.into_response()
+    }
+}

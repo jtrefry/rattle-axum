@@ -407,7 +407,7 @@ mod tests {
         assert!(body.ends_with("\r\n\r\n"));
     }
 
-    #[derive(json::FromJson, json::ToJson)]
+    #[derive(json::FromJson, json::ToJson, json::Schema)]
     struct Task {
         title: String,
         done: bool,

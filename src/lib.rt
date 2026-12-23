@@ -3,35 +3,41 @@
 
 //! Axum-shaped router, handlers, extractors, responses, and `serve`.
 //!
-//! Build a [`Router`], attach routes with [`Router::get`], share state with
-//! [`Router::with_state`], and start the server with [`serve`]. Take a
+//! Build a [`Router`] with [`Router::from_state`], add routes with
+//! [`Router::get`], and start the server with [`run`]. A handler is a plain
+//! function of extractors that returns `Result<Json<T>, HttpError>`. Its types
+//! are the route's documentation: see [`Router::openapi`]. Take a
 //! [`ws::WebSocketUpgrade`] in a handler to open a WebSocket.
 
 #![dialect(Rust)]
 
 mod bearer;
+mod error;
 mod extract;
 mod form;
 mod handler;
+mod openapi;
+mod operation;
 mod origin;
 mod path;
 mod query;
 mod request_id;
 mod response;
 mod router;
+mod run;
 mod serve;
 pub mod ws;
 
 pub use bearer::{bearer_token, path_protected, token_allowed};
+pub use error::HttpError;
 pub use extract::{FromRequest, Json, Params, Path, Query, State};
 pub use form::{form_field, Cookies, Form, FromField, FromForm};
-pub use handler::{
-    Extracting, Handler, IntoHandler, IsHandler, SharedHandler, WithJson, WithPath, WithQuery,
-    WithState, WithStateJson, WithStatePath, WithStatePathJson,
-};
+pub use handler::{Extracting, Handler, IntoHandler, IsHandler, SharedHandler};
 pub use http;
 pub use json;
+pub use operation::Operation;
 pub use request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
 pub use response::{error_response, IntoResponse};
 pub use router::Router;
+pub use run::run;
 pub use serve::{serve, serve_until, serve_until_with, serve_with, ServeConfig};

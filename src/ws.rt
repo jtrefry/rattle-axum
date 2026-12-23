@@ -194,6 +194,10 @@ impl<S> FromRequest<S> for WebSocketUpgrade {
             limit: RateLimit::new(),
         })
     }
+
+    fn describe(operation: &mut crate::Operation, _types: &mut json::Types) {
+        operation.websocket = true;
+    }
 }
 
 impl WebSocketUpgrade {

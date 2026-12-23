@@ -1,0 +1,33 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Start a server, and stop it cleanly.
+
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crate::router::Router;
+use crate::serve::{serve_until_with, ServeConfig};
+
+/// Check `router`, listen on `address`, and serve until `SIGINT` or `SIGTERM`.
+/// Open requests then finish or time out, and this returns.
+pub fn run<S>(address: SocketAddr, router: Router<S>, config: ServeConfig) -> io::Result<()>
+where
+    S: Send + Sync + 'static,
+{
+    router.check().map_err(|problem| io::Error::new(io::ErrorKind::InvalidInput, problem))?;
+    let signals = Signals::new(&[Signal::Interrupt, Signal::Terminate])?;
+    let listener = TcpListener::bind(address)?;
+    eprintln!("listening on http://{address}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopper = Arc::clone(&stop);
+    thread::spawn(move || {
+        let _ = signals.wait();
+        stopper.store(true, Ordering::SeqCst);
+    });
+    serve_until_with(listener, router, stop, config)
+}

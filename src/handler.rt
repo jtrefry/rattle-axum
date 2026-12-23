@@ -7,16 +7,19 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use http::Request;
-use json::Value;
+use json::Types;
 
-use crate::extract::{json_from_request, FromRequest, Json, Params, Path, Query, State};
-use crate::query::parse_query;
-use crate::response::{error_response, IntoResponse};
+use crate::extract::{FromRequest, Params};
+use crate::operation::Operation;
+use crate::response::IntoResponse;
 
 /// Type-erased handler.
 pub trait Handler<S>: Send + Sync {
     /// Run the handler for `request`.
     fn call(&self, request: &Request, params: &Params, state: &S) -> http::Response;
+
+    /// Say what the handler takes and answers.
+    fn describe(&self, operation: &mut Operation, types: &mut Types);
 }
 
 impl<S, F, R> Handler<S> for F
@@ -27,122 +30,9 @@ where
     fn call(&self, _request: &Request, _params: &Params, _state: &S) -> http::Response {
         self().into_response()
     }
-}
 
-/// Handler that takes [`State`].
-pub struct WithState<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithState<F>
-where
-    S: Clone,
-    F: Fn(State<S>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, _request: &Request, _params: &Params, state: &S) -> http::Response {
-        (self.0)(State(state.clone())).into_response()
-    }
-}
-
-/// Handler that takes [`Json`].
-pub struct WithJson<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithJson<F>
-where
-    F: Fn(Json<Value>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, request: &Request, _params: &Params, _state: &S) -> http::Response {
-        match json_from_request(request) {
-            Ok(body) => (self.0)(body).into_response(),
-            Err(response) => response,
-        }
-    }
-}
-
-/// Handler that takes [`Path<String>`] from the first capture.
-pub struct WithPath<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithPath<F>
-where
-    F: Fn(Path<String>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, _request: &Request, params: &Params, _state: &S) -> http::Response {
-        match params.first() {
-            Some((_, value)) => (self.0)(Path(value.clone())).into_response(),
-            None => error_response(http::StatusCode::BAD_REQUEST, "missing path parameter"),
-        }
-    }
-}
-
-/// Handler that takes [`Query`].
-pub struct WithQuery<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithQuery<F>
-where
-    F: Fn(Query<Vec<(String, String)>>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, request: &Request, _params: &Params, _state: &S) -> http::Response {
-        let query = parse_query(request.uri().query());
-        (self.0)(Query(query)).into_response()
-    }
-}
-
-/// Handler that takes [`State`] and [`Json`].
-pub struct WithStateJson<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithStateJson<F>
-where
-    S: Clone,
-    F: Fn(State<S>, Json<Value>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, request: &Request, _params: &Params, state: &S) -> http::Response {
-        match json_from_request(request) {
-            Ok(body) => (self.0)(State(state.clone()), body).into_response(),
-            Err(response) => response,
-        }
-    }
-}
-
-/// Handler that takes [`State`] and [`Path<String>`].
-pub struct WithStatePath<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithStatePath<F>
-where
-    S: Clone,
-    F: Fn(State<S>, Path<String>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, _request: &Request, params: &Params, state: &S) -> http::Response {
-        match params.first() {
-            Some((_, value)) => (self.0)(State(state.clone()), Path(value.clone())).into_response(),
-            None => error_response(http::StatusCode::BAD_REQUEST, "missing path parameter"),
-        }
-    }
-}
-
-/// Handler that takes [`State`], [`Path<String>`], and [`Json`].
-pub struct WithStatePathJson<F>(pub F);
-
-impl<S, F, R> Handler<S> for WithStatePathJson<F>
-where
-    S: Clone,
-    F: Fn(State<S>, Path<String>, Json<Value>) -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, request: &Request, params: &Params, state: &S) -> http::Response {
-        let path = match params.first() {
-            Some((_, value)) => Path(value.clone()),
-            None => {
-                return error_response(http::StatusCode::BAD_REQUEST, "missing path parameter");
-            }
-        };
-        match json_from_request(request) {
-            Ok(body) => (self.0)(State(state.clone()), path, body).into_response(),
-            Err(response) => response,
-        }
+    fn describe(&self, operation: &mut Operation, types: &mut Types) {
+        R::describe(operation, types);
     }
 }
 
@@ -158,8 +48,8 @@ pub type SharedHandler<S> = Arc<dyn Handler<S>>;
 /// fn update(State(db): State<Db>, Path(id): Path<String>, Json(task): Json<Task>) -> StatusCode
 /// ```
 ///
-/// So is any [`Handler`], such as a function with no arguments or one of the
-/// `With*` wrappers. `T` only tells the impls apart; callers never name it.
+/// So is a function with no arguments. `T` only tells the impls apart;
+/// callers never name it.
 pub trait IntoHandler<T, S> {
     /// Box the handler for the route table.
     fn into_handler(self) -> SharedHandler<S>;
@@ -202,6 +92,11 @@ macro_rules! extracting_handler {
                 )+
                 (self.function)($($argument),+).into_response()
             }
+
+            fn describe(&self, operation: &mut Operation, types: &mut Types) {
+                $($argument::describe(operation, types);)+
+                R::describe(operation, types);
+            }
         }
 
         impl<S, F, R, $($argument),+> IntoHandler<($($argument,)+), S> for F
@@ -240,7 +135,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IntoResponse;
+    use crate::extract::{Path, Query, State};
     use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
 
     fn health() -> &'static str {
@@ -260,7 +155,6 @@ mod tests {
         let response = handler.call(&request, &Vec::new(), &());
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.body(), b"ok");
-        let _ = "ok".into_response();
     }
 
     fn get(path: &str) -> Request {
@@ -310,34 +204,5 @@ mod tests {
         let params = vec![("id".to_string(), "9".to_string())];
         let response = handler.call(&get("/items/9?a=1"), &params, &4);
         assert_eq!(response.body(), b"4 9 1 GET /items/9 0");
-    }
-
-    #[test]
-    fn handlers_and_wrappers_still_convert() {
-        let plain: SharedHandler<()> = health.into_handler();
-        assert_eq!(plain.call(&get("/health"), &Vec::new(), &()).body(), b"ok");
-        fn ready(State(flag): State<bool>) -> &'static str {
-            if flag { "ready" } else { "starting" }
-        }
-        let wrapped: SharedHandler<bool> = WithState(ready).into_handler();
-        assert_eq!(wrapped.call(&get("/ready"), &Vec::new(), &true).body(), b"ready");
-    }
-
-    #[test]
-    fn state_path_handler_reads_the_capture() {
-        fn show(State(prefix): State<String>, Path(name): Path<String>) -> String {
-            format!("{prefix} {name}")
-        }
-        let handler = shared(WithStatePath(show));
-        let request = Request::new(
-            Method::Get,
-            Uri::parse("/hello/ada").unwrap(),
-            Version::Http11,
-            HeaderMap::new(),
-            Vec::new(),
-        );
-        let params = vec![("name".to_string(), "ada".to_string())];
-        let response = handler.call(&request, &params, &"hello".to_string());
-        assert_eq!(response.body(), b"hello ada");
     }
 }
