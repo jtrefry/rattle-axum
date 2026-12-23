@@ -1,14 +1,25 @@
-# rattle-axum
+<p align="center">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, WebSockets, and a server. Mistakes do not compile. The picture is of Emberheart, a dark rattlesnake by a campfire.">
+</p>
 
-Routes, extractors, and an HTTP server for [Rattle](https://github.com/anthropics/rattle).
+<h1 align="center">rattle-axum</h1>
 
-This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). Goals, architecture, and coding patterns live in that repository:
+<p align="center">
+  <b>Axum-style routes, extractors, and WebSockets for <a href="https://github.com/anthropics/rattle">Rattle</a>, where mistakes in the routes do not compile.</b>
+</p>
 
-- [Architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md)
-- [Coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md)
-- [Library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md)
+<p align="center">
+  <a href="https://github.com/jtrefry/rattle-axum/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-axum/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/never_panics-proved-12a071" alt="Never panics: proved">
+  <img src="https://img.shields.io/badge/status-research_preview-orange" alt="Status: research preview">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+</p>
 
-The names follow the Rust [`axum`](https://docs.rs/axum) crate where the two do the same thing. Routes differ: they are one table that the compiler checks.
+An HTTP server library for people and AI agents who want the compiler to catch what a review might miss. A route that nobody guards, a route that can never run, and a handler that could panic each [stop the build](#what-the-build-refuses).
+
+**Building something?** Start one level up, where more is done for you: [rattle-web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. Use this library directly for a server or a framework of your own.
+
+The names follow the Rust [`axum`](https://docs.rs/axum) crate where the two do the same thing. Routes differ: they are one table that the compiler checks. This is an independent project, not affiliated with Anthropic, or with the makers of `axum`. Rattle is a research preview that Anthropic says not to use in production, and that goes for this library too.
 
 ## An app
 
@@ -197,6 +208,10 @@ Then depend on `@rattle_axum//:axum`.
 ## Publishing
 
 Rattle has no official crate registry. Publish this library by tagging a GitHub release, such as `v0.1.0`. Consumers depend on that git revision with Bazel. Local builds use the sibling clone.
+
+## More
+
+Goals, architecture, and coding patterns live in [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api): [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md), [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md), and the [library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md).
 
 ## License
 
