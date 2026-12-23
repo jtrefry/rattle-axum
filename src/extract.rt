@@ -31,6 +31,9 @@ pub struct State<S>(pub S);
 
 /// What the path captured: one value, or a tuple of up to three. A value that
 /// does not parse, such as `x` for a `u64`, answers `404`.
+///
+/// Values are decoded: `/hello/ada%20l` gives `ada l`. One that is not UTF-8,
+/// or that hides a `/`, a control character, `.`, or `..`, answers `404`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path<T>(pub T);
 
