@@ -1,0 +1,95 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! The OpenAPI 3.1 document of a router, made from its handlers' types.
+
+use json::Value;
+
+use crate::operation::Operation;
+use crate::router::Router;
+
+fn object(fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
+}
+
+fn text(value: &str) -> Value {
+    Value::String(value.to_string())
+}
+
+fn content(schema: Value) -> Value {
+    object(vec![("application/json", object(vec![("schema", schema)]))])
+}
+
+fn describe(operation: &Operation) -> Value {
+    let mut fields = vec![("operationId", text(&operation.id()))];
+    if !operation.summary.is_empty() {
+        fields.push(("summary", text(&operation.summary)));
+    }
+    let captures: Vec<Value> = operation
+        .path
+        .split('/')
+        .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
+        .map(|name| {
+            object(vec![
+                ("name", text(name)),
+                ("in", text("path")),
+                ("required", Value::Bool(true)),
+                ("schema", object(vec![("type", text("string"))])),
+            ])
+        })
+        .collect();
+    if !captures.is_empty() {
+        fields.push(("parameters", Value::Array(captures)));
+    }
+    if let Some(body) = &operation.body {
+        fields.push(("requestBody", object(vec![("required", Value::Bool(true)), ("content", content(body.clone()))])));
+    }
+    let mut good = vec![("description", text("OK"))];
+    if let Some(answer) = &operation.answer {
+        good.push(("content", content(answer.clone())));
+    }
+    let error = object(vec![("$ref", text("#/components/responses/Error"))]);
+    let status = if operation.websocket { "101" } else { "200" };
+    fields.push(("responses", object(vec![(status, object(good)), ("default", error)])));
+    if operation.public {
+        fields.push(("security", Value::Array(Vec::new())));
+    }
+    object(fields)
+}
+
+impl<S> Router<S> {
+    /// The OpenAPI 3.1 document of every route here.
+    pub fn openapi(&self, title: &str, version: &str) -> Value {
+        let mut paths: Vec<(String, Value)> = Vec::new();
+        for operation in self.operations() {
+            let method = operation.method.to_ascii_lowercase();
+            let entry = (method, describe(operation));
+            match paths.iter_mut().find(|(path, _)| *path == operation.path) {
+                Some((_, Value::Object(methods))) => methods.push(entry),
+                _ => paths.push((operation.path.clone(), Value::Object(vec![entry]))),
+            }
+        }
+        let message = object(vec![
+            ("type", text("object")),
+            ("properties", object(vec![("error", object(vec![("type", text("string"))]))])),
+            ("required", Value::Array(vec![text("error")])),
+        ]);
+        let error = object(vec![("description", text("Refused, with the reason")), ("content", content(message))]);
+        let mut components = vec![
+            ("schemas", Value::Object(self.types().to_map())),
+            ("responses", object(vec![("Error", error)])),
+        ];
+        let mut document = vec![
+            ("openapi", text("3.1.0")),
+            ("info", object(vec![("title", text(title)), ("version", text(version))])),
+            ("paths", Value::Object(paths)),
+        ];
+        if self.needs_key() {
+            let bearer = object(vec![("type", text("http")), ("scheme", text("bearer"))]);
+            components.push(("securitySchemes", object(vec![("key", bearer)])));
+            document.push(("security", Value::Array(vec![object(vec![("key", Value::Array(Vec::new()))])])));
+        }
+        document.push(("components", object(components)));
+        object(document)
+    }
+}

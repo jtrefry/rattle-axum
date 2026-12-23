@@ -1,0 +1,60 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! What a route takes and answers, read from its handler's types.
+
+use json::Value;
+
+/// One route, described by its handler's arguments and return type.
+///
+/// Extractors and responses fill this in through `describe`, so a document
+/// or a client made from it cannot drift from the code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Operation {
+    /// `GET`, `POST`, `PUT`, or `DELETE`.
+    pub method: &'static str,
+    /// The path pattern, such as `/snakes/{id}`.
+    pub path: String,
+    /// What the route does, from [`Router::doc`](crate::Router::doc).
+    pub summary: String,
+    /// Schema of the JSON body, when it takes one.
+    pub body: Option<Value>,
+    /// Schema of the JSON answer, when it gives one.
+    pub answer: Option<Value>,
+    /// The route opens a WebSocket.
+    pub websocket: bool,
+    /// An extractor refuses callers who are not signed in.
+    pub guarded: bool,
+    /// Marked with [`Router::public`](crate::Router::public).
+    pub public: bool,
+}
+
+impl Operation {
+    /// A route nothing is known about yet.
+    pub fn new(method: &'static str, path: &str) -> Operation {
+        Operation {
+            method,
+            path: path.to_string(),
+            summary: String::new(),
+            body: None,
+            answer: None,
+            websocket: false,
+            guarded: false,
+            public: false,
+        }
+    }
+
+    /// A name made from the method and path: `putMeUsername` for
+    /// `PUT /me/username`.
+    pub fn id(&self) -> String {
+        let mut id = self.method.to_ascii_lowercase();
+        for word in self.path.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let mut letters = word.chars();
+            if let Some(first) = letters.next() {
+                id.push(first.to_ascii_uppercase());
+                id.extend(letters);
+            }
+        }
+        id
+    }
+}

@@ -5,30 +5,54 @@
 
 use crate::extract::Params;
 
-/// Match `pattern` against `path`. `{name}` captures one segment.
-pub fn match_path(pattern: &str, path: &str) -> Option<Params> {
-    let pattern_parts: Vec<&str> = split_path(pattern);
-    let path_parts: Vec<&str> = split_path(path);
-    if pattern_parts.len() != path_parts.len() {
-        return None;
-    }
-    let mut params = Params::new();
-    for (pattern_part, path_part) in pattern_parts.iter().zip(path_parts.iter()) {
-        if pattern_part.starts_with('{') && pattern_part.ends_with('}') && pattern_part.len() > 2 {
-            let name = &pattern_part[1..pattern_part.len() - 1];
-            params.push((name.to_string(), (*path_part).to_string()));
-        } else if pattern_part != path_part {
-            return None;
-        }
-    }
-    Some(params)
+enum Part {
+    Exactly(String),
+    Capture(String),
 }
 
-fn split_path(path: &str) -> Vec<&str> {
-    path.trim_matches('/')
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .collect()
+/// A route pattern, split once when the route is added. `{name}` captures
+/// one segment. Empty segments are skipped.
+pub struct Pattern {
+    parts: Vec<Part>,
+}
+
+fn split_path(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|part| !part.is_empty())
+}
+
+impl Pattern {
+    pub fn new(pattern: &str) -> Pattern {
+        let parts = split_path(pattern)
+            .map(|part| match part.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
+                Some(name) if !name.is_empty() => Part::Capture(name.to_string()),
+                _ => Part::Exactly(part.to_string()),
+            })
+            .collect();
+        Pattern { parts }
+    }
+
+    /// Whether `path` fits, without keeping anything.
+    pub fn matches(&self, path: &str) -> bool {
+        let mut segments = split_path(path);
+        let fits = self.parts.iter().all(|part| match (part, segments.next()) {
+            (Part::Exactly(want), Some(got)) => want == got,
+            (Part::Capture(_), Some(_)) => true,
+            (_, None) => false,
+        });
+        fits && segments.next().is_none()
+    }
+
+    /// The captures of a `path` that matches.
+    pub fn captures(&self, path: &str) -> Params {
+        self.parts
+            .iter()
+            .zip(split_path(path))
+            .filter_map(|(part, segment)| match part {
+                Part::Capture(name) => Some((name.clone(), segment.to_string())),
+                Part::Exactly(_) => None,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -37,9 +61,13 @@ mod tests {
 
     #[test]
     fn matches_literal_and_capture() {
-        assert_eq!(match_path("/health", "/health").unwrap(), Vec::new());
-        let params = match_path("/hello/{name}", "/hello/ada").unwrap();
-        assert_eq!(params, vec![("name".to_string(), "ada".to_string())]);
-        assert!(match_path("/hello/{name}", "/hello").is_none());
+        assert!(Pattern::new("/health").matches("//health/"));
+        let hello = Pattern::new("/hello/{name}");
+        assert!(hello.matches("/hello/ada"));
+        assert_eq!(hello.captures("/hello/ada"), vec![("name".to_string(), "ada".to_string())]);
+        assert!(!hello.matches("/hello"));
+        assert!(!hello.matches("/hello/ada/more"));
+        assert!(!hello.matches("/goodbye/ada"));
+        assert!(Pattern::new("/").matches("/"));
     }
 }

@@ -4,8 +4,9 @@
 //! Extractors that pull typed data from a request.
 
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
-use json::{FromJson, Value};
+use json::{FromJson, Schema, Types, Value};
 
+use crate::operation::Operation;
 use crate::query::parse_query;
 use crate::response::error_response;
 
@@ -17,6 +18,10 @@ use crate::response::error_response;
 pub trait FromRequest<S>: Sized {
     /// Extract `Self`, or answer with an error response.
     fn from_request(request: &Request, params: &Params, state: &S) -> Result<Self, Response>;
+
+    /// Say what this takes from the request. An extractor that refuses
+    /// callers who are not signed in must set `operation.guarded`.
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 /// Shared application state.
@@ -78,7 +83,7 @@ impl<S> FromRequest<S> for Query<Vec<(String, String)>> {
 /// so this also keeps plain cross-site form posts out. Text that is not JSON
 /// gets `400`. JSON that does not fit `T` gets `422`, with the failing path
 /// in the error, such as `$.tags[1]: expected a string`.
-impl<S, T: FromJson> FromRequest<S> for Json<T> {
+impl<S, T: FromJson + Schema> FromRequest<S> for Json<T> {
     fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Json<T>, Response> {
         if !is_json_content_type(request.headers().get("content-type")) {
             return Err(error_response(
@@ -91,6 +96,10 @@ impl<S, T: FromJson> FromRequest<S> for Json<T> {
             Ok(typed) => Ok(Json(typed)),
             Err(error) => Err(error_response(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string())),
         }
+    }
+
+    fn describe(operation: &mut Operation, types: &mut Types) {
+        operation.body = Some(T::schema(types));
     }
 }
 
@@ -161,7 +170,7 @@ mod tests {
         )
     }
 
-    #[derive(Debug, PartialEq, json::FromJson)]
+    #[derive(Debug, PartialEq, json::FromJson, json::Schema)]
     struct Task {
         title: String,
         done: bool,

@@ -96,10 +96,9 @@ where
 ///
 /// Accept blocks, so a new connection is served at once. A watcher thread
 /// checks `stop` every 20 ms and wakes the accept with a loopback connection.
-/// After `stop`, open connections finish their current request and close,
-/// and this call waits up to `config.timeout` for them before it returns.
-/// An open WebSocket is not cut off by `stop`; the app closes it, or it ends
-/// at its idle limit.
+/// After `stop`, this call waits up to `config.timeout` for requests being
+/// answered, and returns. It does not wait for idle connections or open
+/// WebSockets, so a restart is quick: they close when the process ends.
 pub fn serve_until_with<S>(
     listener: TcpListener,
     router: Router<S>,
@@ -119,6 +118,7 @@ where
     });
     let router = Arc::new(router);
     let active = Arc::new(AtomicUsize::new(0));
+    let answering = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _) = match listener.accept() {
             Ok(pair) => pair,
@@ -136,16 +136,33 @@ where
         let router = Arc::clone(&router);
         let active = Arc::clone(&active);
         let stop = Arc::clone(&stop);
+        let answering = Arc::clone(&answering);
         thread::spawn(move || {
-            let _ = handle_connection(stream, router, config, stop);
+            let _ = handle_connection(stream, router, config, stop, answering);
             active.fetch_sub(1, Ordering::SeqCst);
         });
     }
     let deadline = Instant::now() + config.timeout;
-    while active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    while answering.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// Counts one request as being answered, until dropped.
+struct Answering(Arc<AtomicUsize>);
+
+impl Answering {
+    fn new(count: &Arc<AtomicUsize>) -> Answering {
+        count.fetch_add(1, Ordering::SeqCst);
+        Answering(Arc::clone(count))
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn wake_address(local: SocketAddr) -> SocketAddr {
@@ -192,6 +209,7 @@ fn handle_connection<S>(
     router: Arc<Router<S>>,
     config: ServeConfig,
     stop: Arc<AtomicBool>,
+    answering: Arc<AtomicUsize>,
 ) -> Result<(), Error>
 where
     S: Send + Sync + 'static,
@@ -206,6 +224,7 @@ where
         reader.get_mut().ends = Some(Instant::now() + config.timeout);
         match read_request(&mut reader, &config.limits) {
             Ok(mut request) => {
+                let answer = Answering::new(&answering);
                 let started = Instant::now();
                 let id = request_id(&request);
                 request.set_header(REQUEST_ID_HEADER, &id);
@@ -214,7 +233,7 @@ where
                 if response.is_upgrade() {
                     response.set_header(REQUEST_ID_HEADER, &id);
                     log_request(&id, &request, &response, started);
-                    return hand_over(reader, writer, response, config);
+                    return hand_over(reader, writer, response, config, answer);
                 }
                 // HTTP/1.0 cannot read chunks, so a stream to it ends by close.
                 let framing = if request.version() == Version::Http10 {
@@ -262,11 +281,13 @@ fn hand_over(
     mut writer: TcpStream,
     mut response: Response,
     config: ServeConfig,
+    answer: Answering,
 ) -> Result<(), Error> {
     let Some(on_upgrade) = response.take_upgrade() else {
         return Ok(());
     };
     write_response(&mut writer, &response)?;
+    drop(answer);
     reader.get_mut().ends = None;
     reader.get_ref().stream.set_read_timeout(Some(config.websocket_idle))?;
     let closer = writer.try_clone()?;
@@ -323,6 +344,32 @@ mod tests {
 
     fn health() -> &'static str {
         "ok"
+    }
+
+    #[test]
+    fn stopping_waits_for_answers_and_not_for_idle_connections() {
+        fn slow() -> &'static str {
+            thread::sleep(Duration::from_millis(400));
+            "done"
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopper = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            serve_until(listener, Router::new().get("/slow", slow), stop).unwrap();
+        });
+        let _idle = TcpStream::connect(address).unwrap();
+        let mut asking = TcpStream::connect(address).unwrap();
+        asking.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let stopped = Instant::now();
+        stopper.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert!(stopped.elapsed() < Duration::from_secs(5));
+        let mut answer = String::new();
+        asking.read_to_string(&mut answer).unwrap();
+        assert!(answer.ends_with("done"), "{answer}");
     }
 
     #[test]
@@ -407,7 +454,7 @@ mod tests {
         assert!(body.ends_with("\r\n\r\n"));
     }
 
-    #[derive(json::FromJson, json::ToJson)]
+    #[derive(json::FromJson, json::ToJson, json::Schema)]
     struct Task {
         title: String,
         done: bool,

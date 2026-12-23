@@ -1,0 +1,59 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Start a server, and stop it cleanly.
+
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crate::router::Router;
+use crate::serve::{serve_until_with, ServeConfig};
+
+/// Hears `SIGINT` and `SIGTERM`, so the server can stop cleanly.
+pub struct Stop {
+    signals: Signals,
+}
+
+impl Stop {
+    /// Start to listen for the signals. Call it first in `main`: it fails
+    /// once the program has started a thread.
+    pub fn on_signals() -> io::Result<Stop> {
+        let signals = Signals::new(&[Signal::Interrupt, Signal::Terminate]).map_err(|error| {
+            io::Error::new(error.kind(), format!("{error}: call Stop::on_signals first in main, then run_until"))
+        })?;
+        Ok(Stop { signals })
+    }
+}
+
+/// Check `router`, listen on `address`, and serve until `SIGINT` or `SIGTERM`.
+/// Open requests then finish or time out, and this returns.
+///
+/// A program that starts threads of its own must call [`Stop::on_signals`]
+/// before them, and then [`run_until`].
+pub fn run<S>(address: SocketAddr, router: Router<S>, config: ServeConfig) -> io::Result<()>
+where
+    S: Send + Sync + 'static,
+{
+    run_until(Stop::on_signals()?, address, router, config)
+}
+
+/// [`run`], for a program that has started threads since it made `stop`.
+pub fn run_until<S>(stop: Stop, address: SocketAddr, router: Router<S>, config: ServeConfig) -> io::Result<()>
+where
+    S: Send + Sync + 'static,
+{
+    router.check().map_err(|problem| io::Error::new(io::ErrorKind::InvalidInput, problem))?;
+    let listener = TcpListener::bind(address)?;
+    eprintln!("listening on http://{address}");
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stopper = Arc::clone(&stopping);
+    thread::spawn(move || {
+        let _ = stop.signals.wait();
+        stopper.store(true, Ordering::SeqCst);
+    });
+    serve_until_with(listener, router, stopping, config)
+}

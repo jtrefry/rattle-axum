@@ -3,46 +3,67 @@
 
 //! Route table and request dispatch.
 
-use http::{Method, Request, Response, StatusCode};
+use std::sync::Arc;
 
+use http::{Method, Request, Response, StatusCode};
+use json::Types;
+
+use crate::bearer::{bearer_token, path_protected, token_allowed};
 use crate::handler::{IntoHandler, SharedHandler};
-use crate::path::match_path;
+use crate::operation::Operation;
+use crate::path::Pattern;
 use crate::response::error_response;
 
 struct Route<S> {
     method: Method,
-    path: String,
+    pattern: Pattern,
     handler: SharedHandler<S>,
 }
 
 /// Axum-shaped router.
 pub struct Router<S = ()> {
     routes: Vec<Route<S>>,
+    /// What each route does, in the order of `routes`.
+    operations: Vec<Operation>,
+    types: Types,
     state: S,
     protected: Vec<(String, Vec<String>)>,
+    /// Keys for every route that is not public.
+    keys: Option<Vec<String>>,
     same_origin: bool,
+    closed: bool,
+    finish: Option<Arc<dyn Fn(&mut Response) + Send + Sync>>,
 }
 
 impl Router<()> {
     /// Empty router.
     pub fn new() -> Router<()> {
+        Router::from_state(())
+    }
+
+    /// Build a router that holds `state`. Handlers read it with `State`.
+    pub fn from_state<S>(state: S) -> Router<S> {
         Router {
             routes: Vec::new(),
-            state: (),
+            operations: Vec::new(),
+            types: Types::new(),
+            state,
             protected: Vec::new(),
+            keys: None,
             same_origin: false,
+            closed: false,
+            finish: None,
         }
     }
 }
 
-impl<S> Router<S> {
-    /// Replace the shared state. Add routes on a router that already has the
-    /// state type, such as [`Router::from_state`].
-    pub fn with_state(mut self, state: S) -> Router<S> {
-        self.state = state;
-        self
+impl Default for Router<()> {
+    fn default() -> Router<()> {
+        Router::new()
     }
+}
 
+impl<S> Router<S> {
     /// Add a GET route.
     pub fn get<H, T>(self, path: &str, handler: H) -> Router<S>
     where
@@ -84,11 +105,51 @@ impl<S> Router<S> {
         H: IntoHandler<T, S>,
         S: 'static,
     {
-        self.routes.push(Route {
-            method,
-            path: path.to_string(),
-            handler: handler.into_handler(),
-        });
+        let verb = match method {
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            _ => "GET",
+        };
+        let mut operation = Operation::new(verb, path);
+        let handler = handler.into_handler();
+        handler.describe(&mut operation, &mut self.types);
+        self.operations.push(operation);
+        self.routes.push(Route { method, pattern: Pattern::new(path), handler });
+        self
+    }
+
+    /// Say what the route just added does, for its documentation.
+    pub fn doc(mut self, summary: &str) -> Router<S> {
+        if let Some(operation) = self.operations.last_mut() {
+            operation.summary = summary.to_string();
+        }
+        self
+    }
+
+    /// Let anybody call the route just added. See [`Router::closed`].
+    pub fn public(mut self) -> Router<S> {
+        if let Some(operation) = self.operations.last_mut() {
+            operation.public = true;
+        }
+        self
+    }
+
+    /// Refuse to serve a route that does not check its caller.
+    ///
+    /// Each route must need a key ([`Router::require_key`] or
+    /// [`Router::require_bearer`]), take an extractor that signs the caller
+    /// in, or be marked [`Router::public`]. [`Router::check`] names any that
+    /// does none, and [`run`](crate::run) will not start with one.
+    pub fn closed(mut self) -> Router<S> {
+        self.closed = true;
+        self
+    }
+
+    /// Require a Bearer key on every route that is not [`Router::public`],
+    /// and on paths with no route. An empty key list rejects every request.
+    pub fn require_key(mut self, keys: Vec<String>) -> Router<S> {
+        self.keys = Some(keys);
         self
     }
 
@@ -113,18 +174,70 @@ impl<S> Router<S> {
         self
     }
 
+    /// Run `finish` on every response, refusals included, such as to add
+    /// headers. A later call replaces an earlier one.
+    pub fn finish(mut self, finish: impl Fn(&mut Response) + Send + Sync + 'static) -> Router<S> {
+        self.finish = Some(Arc::new(finish));
+        self
+    }
+
+    /// What every route takes and answers, in the order they were added.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    /// The named types those routes use.
+    pub fn types(&self) -> &Types {
+        &self.types
+    }
+
+    pub(crate) fn needs_key(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    fn checks_caller(&self, operation: &Operation) -> bool {
+        operation.public
+            || operation.guarded
+            || self.keys.is_some()
+            || self.protected.iter().any(|(prefix, _)| path_protected(&operation.path, prefix))
+    }
+
+    /// Find routes that cannot work, or that anybody could call by mistake.
+    /// The message says how to fix the first. Call this in a test.
+    pub fn check(&self) -> Result<(), String> {
+        for (index, operation) in self.operations.iter().enumerate() {
+            let Operation { method, path, .. } = operation;
+            if self.closed && !self.checks_caller(operation) {
+                return Err(format!(
+                    "{method} {path} does not check its caller: take an extractor that signs the caller in, or add .public() after the route"
+                ));
+            }
+            let earlier = self.operations.iter().take(index);
+            if earlier.clone().any(|other| other.method == *method && other.path == *path) {
+                return Err(format!("{method} {path} is added twice: remove one"));
+            }
+        }
+        Ok(())
+    }
+
     /// Dispatch `request` to a matching route.
     pub fn call(&self, request: &Request) -> Response {
+        let mut response = self.dispatch(request);
+        if let Some(finish) = &self.finish {
+            finish(&mut response);
+        }
+        response
+    }
+
+    fn dispatch(&self, request: &Request) -> Response {
         if self.same_origin && !crate::origin::same_origin(request) {
             return error_response(StatusCode::FORBIDDEN, "cross-site request refused");
         }
         let path = request.uri().path();
+        let allowed = |keys: &[String]| bearer_token(request).is_some_and(|token| token_allowed(token, keys));
         for (prefix, keys) in &self.protected {
-            if crate::bearer::path_protected(path, prefix) {
-                match crate::bearer::bearer_token(request) {
-                    Some(token) if crate::bearer::token_allowed(token, keys) => {}
-                    _ => return error_response(StatusCode::UNAUTHORIZED, "unauthorized"),
-                }
+            if path_protected(path, prefix) && !allowed(keys) {
+                return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
             }
         }
         // HEAD runs the GET handler. `serve` drops the body when it writes.
@@ -133,36 +246,29 @@ impl<S> Router<S> {
             other => other,
         };
         let mut path_matched = false;
-        for route in &self.routes {
-            if let Some(params) = match_path(&route.path, path) {
+        let mut found = None;
+        for (route, operation) in self.routes.iter().zip(&self.operations) {
+            if route.pattern.matches(path) {
                 path_matched = true;
                 if route.method == *method {
-                    return route.handler.call(request, &params, &self.state);
+                    found = Some((route, operation));
+                    break;
                 }
             }
         }
-        if path_matched {
-            error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
-        } else {
-            error_response(StatusCode::NOT_FOUND, "not found")
+        let public = found.as_ref().is_some_and(|(_, operation)| operation.public);
+        if let (Some(keys), false) = (&self.keys, public) {
+            if !allowed(keys) {
+                return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
+            }
         }
-    }
-}
-
-impl Default for Router<()> {
-    fn default() -> Router<()> {
-        Router::new()
-    }
-}
-
-impl Router<()> {
-    /// Build a router that already holds `state`.
-    pub fn from_state<S>(state: S) -> Router<S> {
-        Router {
-            routes: Vec::new(),
-            state,
-            protected: Vec::new(),
-            same_origin: false,
+        match found {
+            Some((_, operation)) if self.closed && !self.checks_caller(operation) => {
+                error_response(StatusCode::FORBIDDEN, "this route does not check its caller")
+            }
+            Some((route, _)) => route.handler.call(request, &route.pattern.captures(path), &self.state),
+            None if path_matched => error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+            None => error_response(StatusCode::NOT_FOUND, "not found"),
         }
     }
 }
@@ -171,7 +277,7 @@ impl Router<()> {
 mod tests {
     use super::*;
     use crate::extract::{Path, Query, State};
-    use crate::handler::{WithPath, WithQuery, WithState};
+    use crate::{HttpError, Json};
     use http::{HeaderMap, Uri, Version};
 
     fn health() -> &'static str {
@@ -274,9 +380,9 @@ mod tests {
         }
 
         let router = Router::from_state("hi".to_string())
-            .get("/hello/{name}", WithPath(hello))
-            .get("/search", WithQuery(search))
-            .get("/greet", WithState(greet));
+            .get("/hello/{name}", hello)
+            .get("/search", search)
+            .get("/greet", greet);
 
         assert_eq!(
             router.call(&request(Method::Get, "/hello/ada")).body(),
@@ -287,5 +393,81 @@ mod tests {
             b"rattle"
         );
         assert_eq!(router.call(&request(Method::Get, "/greet")).body(), b"hi");
+    }
+
+    #[derive(json::FromJson, json::Schema)]
+    struct NewName {
+        /// What others see.
+        name: String,
+    }
+
+    #[derive(json::ToJson, json::Schema)]
+    struct Account {
+        name: String,
+    }
+
+    fn rename(Path(_id): Path<String>, Json(body): Json<NewName>) -> Result<Json<Account>, HttpError> {
+        if body.name.is_empty() {
+            return Err(HttpError::conflict("a name is needed"));
+        }
+        Ok(Json(Account { name: body.name }))
+    }
+
+    #[test]
+    fn a_route_describes_itself() {
+        let router = Router::new().put("/accounts/{id}", rename).doc("Take a name");
+        let operation = router.operations().first().unwrap();
+        assert_eq!(operation.id(), "putAccountsId");
+        let document = json::to_string(&router.openapi("Test", "1")).unwrap();
+        for part in [
+            r##""requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewName"}}}}"##,
+            r##""200":{"description":"OK","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Account"}}}}"##,
+            r#""summary":"Take a name""#,
+            r#""name":"id","in":"path""#,
+            r#""description":"What others see.""#,
+        ] {
+            assert!(document.contains(part), "{part} is not in {document}");
+        }
+    }
+
+    #[test]
+    fn a_closed_router_names_the_open_route() {
+        let open = Router::new().get("/health", health).public().get("/secret", health).closed();
+        assert!(open.check().unwrap_err().starts_with("GET /secret does not check its caller"));
+        assert_eq!(open.call(&request(Method::Get, "/secret")).status(), StatusCode::FORBIDDEN);
+        assert_eq!(open.call(&request(Method::Get, "/health")).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn a_key_guards_everything_not_public() {
+        let router = Router::new()
+            .get("/health", health)
+            .public()
+            .get("/notes", health)
+            .require_key(vec!["secret".to_string()])
+            .closed();
+        assert_eq!(router.check(), Ok(()));
+        assert_eq!(router.call(&request(Method::Get, "/health")).status(), StatusCode::OK);
+        for path in ["/notes", "//notes", "/missing"] {
+            assert_eq!(router.call(&request(Method::Get, path)).status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Bearer secret").unwrap();
+        let known = Request::new(Method::Get, Uri::parse("/notes").unwrap(), Version::Http11, headers, Vec::new());
+        assert_eq!(router.call(&known).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn a_route_added_twice_is_named() {
+        let router = Router::new().get("/a", health).get("/a", health);
+        assert_eq!(router.check().unwrap_err(), "GET /a is added twice: remove one");
+    }
+
+    #[test]
+    fn finish_sees_every_response() {
+        let router = Router::new().get("/health", health).finish(|response| response.set_header("X-Seen", "1"));
+        for path in ["/health", "/missing"] {
+            assert_eq!(router.call(&request(Method::Get, path)).headers().get("x-seen"), Some("1"));
+        }
     }
 }
