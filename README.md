@@ -126,6 +126,10 @@ fn live(SignedIn(me): SignedIn, State(app): State<App>, upgrade: WebSocketUpgrad
 - A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) is closed, so clients should send a heartbeat more often than that.
 - Each open socket holds a thread and counts toward `max_connections`. Stopping the server does not wait for open sockets.
 
+## Call another API
+
+`Remote::new(url, key)` is a client for another JSON API. `api.get::<Note>("/notes/7")?` gives a checked value, or an `HttpError` that is ready to return: a refusal keeps its own words, and an API that is down is a `503`. It speaks plain HTTP, so call only this machine or a private network.
+
 ## In place of the standard library
 
 These standard items may panic, so an app with `#![never_panics]` cannot use them:

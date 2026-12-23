@@ -461,3 +461,19 @@ fn quiet_websockets_end_at_the_idle_limit() {
 fn plain_requests_to_a_socket_get_426() {
     assert_eq!(get("/live").0, 426);
 }
+
+#[test]
+fn a_remote_api_answers_with_types_and_refuses_with_its_own_words() {
+    let (server, _serving) = start(ServeConfig::new());
+    let api = crate::Remote::new(&format!("http://127.0.0.1:{}/", server.port), "key");
+    assert!(api.health().is_ok());
+    // This API signs callers in with `X-Me`, so the key alone is refused.
+    let refused = api.get::<Task>("/six").map(|_| ()).unwrap_err();
+    assert_eq!((refused.status().as_u16(), refused.message()), (503, "api offline"));
+    let missing = api.get::<Task>("/missing").map(|_| ()).unwrap_err();
+    assert_eq!((missing.status().as_u16(), missing.message()), (404, "not found"));
+    // `/health` answers text, which is no task.
+    assert_eq!(api.get::<Task>("/health").map(|_| ()).unwrap_err().status().as_u16(), 503);
+    let unset = crate::Remote::new("", "key");
+    assert!(!unset.is_set() && unset.health().is_err());
+}
