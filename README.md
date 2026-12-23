@@ -22,7 +22,7 @@ This slice covers:
 - `IntoResponse` for text, `Json<T>` of any `ToJson` type, status codes, `(StatusCode, R)`, `Result<T, E>`, and `Response`, including streamed responses
 - `HttpError`, the error a handler returns: `HttpError::not_found("no such task")` answers `404` with `{"error":"no such task"}`
 - `with`, to set a cookie or a header on a typed reply
-- `run`, which checks the router, listens, and stops cleanly on `SIGINT` or `SIGTERM`
+- `run`, which checks the router, listens, and stops cleanly on `SIGINT` or `SIGTERM`. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`
 - `serve`, `serve_with`, `serve_until`, and `serve_until_with`. `serve_until` returns after `stop` is set.
 - `ServeConfig` for header and body caps, a connection timeout, and a WebSocket idle limit
 - `ws::WebSocketUpgrade`, `ws::WebSocket`, `ws::WebSocketSender`, `ws::Message`, `ws::CloseFrame`, and `ws::RateLimit` for WebSockets
@@ -88,7 +88,7 @@ let router = Router::new().get("/live", live);
 - `recv` joins fragments, answers pings, and finishes the close handshake. A message over the cap (64 KiB by default, set with `max_message_size`) closes with `1009`, bad UTF-8 with `1007`, and a protocol error with `1002`. Each returns the error once, and then `recv` returns `None`.
 - A peer may send 50 frames a second on average, with bursts of 100, pings included. Over that, the socket closes with `1008`. Change it with `rate_limit(RateLimit { per_second, burst })`.
 - `WebSocketSender` is `Clone` and writes whole frames under a lock, so many threads can push to one socket. `close` starts the close handshake, and `shutdown` drops the connection at once.
-- A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) gets `Error::Timeout` from `recv`, so clients should send a heartbeat more often than that. Each open socket holds a thread and counts toward `max_connections`. `serve_until`'s `stop` does not cut open sockets off.
+- A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) gets `Error::Timeout` from `recv`, so clients should send a heartbeat more often than that. Each open socket holds a thread and counts toward `max_connections`. Stopping the server does not wait for open sockets.
 
 ## Clone
 
