@@ -1,58 +1,92 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! Match a route pattern against a request path.
+//! Match a route's path against a request's.
 
-use crate::extract::Params;
-
-enum Part {
-    Exactly(String),
-    Capture(String),
-}
-
-/// A route pattern, split once when the route is added. `{name}` captures
-/// one segment. Empty segments are skipped.
-pub struct Pattern {
-    parts: Vec<Part>,
-}
-
-fn split_path(path: &str) -> impl Iterator<Item = &str> {
+fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|part| !part.is_empty())
 }
 
-impl Pattern {
-    pub fn new(pattern: &str) -> Pattern {
-        let parts = split_path(pattern)
-            .map(|part| match part.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) {
-                Some(name) if !name.is_empty() => Part::Capture(name.to_string()),
-                _ => Part::Exactly(part.to_string()),
-            })
-            .collect();
-        Pattern { parts }
-    }
+fn is_capture(part: &str) -> bool {
+    part.starts_with('{') && part.ends_with('}')
+}
 
-    /// Whether `path` fits, without keeping anything.
-    pub fn matches(&self, path: &str) -> bool {
-        let mut segments = split_path(path);
-        let fits = self.parts.iter().all(|part| match (part, segments.next()) {
-            (Part::Exactly(want), Some(got)) => want == got,
-            (Part::Capture(_), Some(_)) => true,
-            (_, None) => false,
-        });
-        fits && segments.next().is_none()
+/// Whether `path` fits `pattern`. `{name}` takes one segment, and empty
+/// segments do not count.
+pub fn fits(pattern: &str, path: &str) -> bool {
+    let mut segments = parts(path);
+    for want in parts(pattern) {
+        match segments.next() {
+            Some(got) if is_capture(want) || want == got => {}
+            _ => return false,
+        }
     }
+    segments.next().is_none()
+}
 
-    /// The captures of a `path` that matches.
-    pub fn captures(&self, path: &str) -> Params {
-        self.parts
-            .iter()
-            .zip(split_path(path))
-            .filter_map(|(part, segment)| match part {
-                Part::Capture(name) => Some((name.clone(), segment.to_string())),
-                Part::Exactly(_) => None,
-            })
-            .collect()
+/// What a `path` that fits gives each `{name}`.
+pub fn captures(pattern: &str, path: &str) -> Vec<String> {
+    let both = parts(pattern).zip(parts(path));
+    both.filter(|(want, _)| is_capture(want)).map(|(_, got)| got.to_string()).collect()
+}
+
+/// How many segments `pattern` captures.
+pub fn capture_count(pattern: &str) -> usize {
+    parts(pattern).filter(|part| is_capture(part)).count()
+}
+
+/// Whether `route` can ever run: no earlier one of `routes` takes all of its
+/// requests. Each is a method, a space, and a path.
+pub const fn can_run(routes: &[&str], route: &str) -> bool {
+    let mut index = 0;
+    let mut seen = false;
+    while index < routes.len() {
+        if equal(routes[index].as_bytes(), route.as_bytes()) {
+            if seen {
+                return false;
+            }
+            seen = true;
+        } else if !seen && covers(routes[index].as_bytes(), route.as_bytes()) {
+            return false;
+        }
+        index += 1;
     }
+    seen
+}
+
+const fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// Whether every request that fits `route` also fits `earlier`.
+const fn covers(earlier: &[u8], route: &[u8]) -> bool {
+    let (mut a, mut b) = (0, 0);
+    while a < earlier.len() && b < route.len() {
+        if earlier[a] == b'{' {
+            while a < earlier.len() && earlier[a] != b'/' {
+                a += 1;
+            }
+            while b < route.len() && route[b] != b'/' {
+                b += 1;
+            }
+        } else if earlier[a] == route[b] {
+            a += 1;
+            b += 1;
+        } else {
+            return false;
+        }
+    }
+    a == earlier.len() && b == route.len()
 }
 
 #[cfg(test)]
@@ -60,14 +94,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_literal_and_capture() {
-        assert!(Pattern::new("/health").matches("//health/"));
-        let hello = Pattern::new("/hello/{name}");
-        assert!(hello.matches("/hello/ada"));
-        assert_eq!(hello.captures("/hello/ada"), vec![("name".to_string(), "ada".to_string())]);
-        assert!(!hello.matches("/hello"));
-        assert!(!hello.matches("/hello/ada/more"));
-        assert!(!hello.matches("/goodbye/ada"));
-        assert!(Pattern::new("/").matches("/"));
+    fn paths_fit_by_segment() {
+        assert!(fits("/", "/"));
+        assert!(fits("/notes/{id}", "//notes/n1"));
+        assert!(!fits("/notes/{id}", "/notes"));
+        assert!(!fits("/notes/{id}", "/notes/n1/more"));
+        assert_eq!(captures("/a/{b}/c/{d}", "/a/1/c/2"), vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(capture_count("/a/{b}/c/{d}"), 2);
+    }
+
+    #[test]
+    fn a_route_behind_another_cannot_run() {
+        let routes = ["GET /", "GET /{file}", "GET /health", "POST /health", "GET /a/{b}", "GET /a/{c}", "GET /x", "GET /x"];
+        for (route, runs) in [
+            ("GET /", true),
+            ("GET /{file}", true),
+            ("GET /health", false),
+            ("POST /health", true),
+            ("GET /a/{b}", true),
+            ("GET /a/{c}", false),
+            ("GET /x", false),
+        ] {
+            assert_eq!(can_run(&routes, route), runs, "{route}");
+        }
     }
 }

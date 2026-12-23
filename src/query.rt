@@ -24,26 +24,20 @@ pub fn parse_query(query: Option<&str>) -> Vec<(String, String)> {
 /// Decode `+` and `%XX` into bytes, then read them as UTF-8. Invalid UTF-8
 /// becomes U+FFFD.
 fn decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        let high = bytes.get(index + 1).and_then(|next| from_hex(*next));
-        let low = bytes.get(index + 2).and_then(|next| from_hex(*next));
-        match (byte, high, low) {
-            (b'%', Some(high), Some(low)) => {
-                out.push(high * 16 + low);
-                index += 3;
-            }
-            (b'+', _, _) => {
-                out.push(b' ');
-                index += 1;
-            }
-            _ => {
-                out.push(byte);
-                index += 1;
-            }
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        rest = after;
+        match (byte, after) {
+            (b'%', [high, low, after @ ..]) => match (from_hex(*high), from_hex(*low)) {
+                (Some(high), Some(low)) => {
+                    out.push((high << 4) | low);
+                    rest = after;
+                }
+                _ => out.push(b'%'),
+            },
+            (b'+', _) => out.push(b' '),
+            _ => out.push(*byte),
         }
     }
     String::from_utf8_lossy(&out).into_owned()

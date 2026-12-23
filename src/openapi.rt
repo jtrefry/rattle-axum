@@ -1,12 +1,12 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! The OpenAPI 3.1 document of a router, made from its handlers' types.
+//! The OpenAPI 3.1 document of a service, made from its handlers' types.
 
 use json::Value;
 
+use crate::api::Api;
 use crate::operation::Operation;
-use crate::router::Router;
 
 fn object(fields: Vec<(&str, Value)>) -> Value {
     Value::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
@@ -57,16 +57,16 @@ fn describe(operation: &Operation) -> Value {
     object(fields)
 }
 
-impl<S> Router<S> {
+impl Api {
     /// The OpenAPI 3.1 document of every route here.
     pub fn openapi(&self, title: &str, version: &str) -> Value {
         let mut paths: Vec<(String, Value)> = Vec::new();
         for operation in self.operations() {
             let method = operation.method.to_ascii_lowercase();
             let entry = (method, describe(operation));
-            match paths.iter_mut().find(|(path, _)| *path == operation.path) {
+            match paths.iter_mut().find(|(path, _)| path == operation.path) {
                 Some((_, Value::Object(methods))) => methods.push(entry),
-                _ => paths.push((operation.path.clone(), Value::Object(vec![entry]))),
+                _ => paths.push((operation.path.to_string(), Value::Object(vec![entry]))),
             }
         }
         let message = object(vec![
@@ -84,7 +84,7 @@ impl<S> Router<S> {
             ("info", object(vec![("title", text(title)), ("version", text(version))])),
             ("paths", Value::Object(paths)),
         ];
-        if self.needs_key() {
+        if self.keyed {
             let bearer = object(vec![("type", text("http")), ("scheme", text("bearer"))]);
             components.push(("securitySchemes", object(vec![("key", bearer)])));
             document.push(("security", Value::Array(vec![object(vec![("key", Value::Array(Vec::new()))])])));

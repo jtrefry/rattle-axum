@@ -1,25 +1,25 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! Accept connections and serve a router.
+//! Accept connections and serve an app.
 
-use std::io::{self, BufReader, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::{
-    read_request, write_response, write_response_head, write_streaming_response, Error, Framing,
-    Limits, Method, Request, Response, StatusCode, Upgraded, Version,
+    Buffered, Error, Limits, Method, Moment, Response, StatusCode, Wire, log, pause, read_request,
+    spawn, write_response, write_response_head,
 };
 
-use crate::request_id::{request_id, REQUEST_ID_HEADER};
-use crate::response::error_response;
-use crate::router::Router;
+use crate::call::{Call, Line};
+use crate::request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
+use crate::response::{error_response, shown};
+use crate::service::Service;
 
-/// Limits and timeouts for [`serve_with`].
+/// Limits and timeouts for [`run`](crate::run).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServeConfig {
     /// Header and body caps.
@@ -55,114 +55,118 @@ impl Default for ServeConfig {
     }
 }
 
-/// Serve `router` on `listener` until the process ends.
-pub fn serve<S>(listener: TcpListener, router: Router<S>) -> std::io::Result<()>
-where
-    S: Send + Sync + 'static,
-{
-    serve_with(listener, router, ServeConfig::new())
+/// Tells a server to stop.
+#[derive(Clone)]
+pub struct Stopping {
+    asked: Arc<AtomicBool>,
 }
 
-/// Serve `router` with caller-chosen limits and timeouts.
-pub fn serve_with<S>(
-    listener: TcpListener,
-    router: Router<S>,
+impl Stopping {
+    /// Not stopping yet.
+    pub fn new() -> Stopping {
+        Stopping { asked: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Stop now.
+    pub fn stop(&self) {
+        self.asked.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether it was told to.
+    pub fn is_stopping(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for Stopping {
+    fn default() -> Stopping {
+        Stopping::new()
+    }
+}
+
+/// Counts one of something, until dropped.
+pub(crate) struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    pub(crate) fn new(count: &Arc<AtomicUsize>) -> Counted {
+        count.fetch_add(1, Ordering::SeqCst);
+        Counted(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A connection that somebody has just opened.
+pub struct Connection {
+    stream: TcpStream,
     config: ServeConfig,
-) -> std::io::Result<()>
-where
-    S: Send + Sync + 'static,
-{
-    serve_until_with(
-        listener,
-        router,
-        Arc::new(AtomicBool::new(false)),
-        config,
-    )
+    stopping: Stopping,
+    answering: Arc<AtomicUsize>,
+    /// Counts this connection while it is open.
+    _open: Counted,
 }
 
-/// Serve until `stop` is true.
-pub fn serve_until<S>(
-    listener: TcpListener,
-    router: Router<S>,
-    stop: Arc<AtomicBool>,
-) -> std::io::Result<()>
-where
-    S: Send + Sync + 'static,
-{
-    serve_until_with(listener, router, stop, ServeConfig::new())
-}
-
-/// Serve until `stop` is true, using `config`.
+/// Serve `service` on `listener` until `stopping` says to stop.
 ///
 /// Accept blocks, so a new connection is served at once. A watcher thread
-/// checks `stop` every 20 ms and wakes the accept with a loopback connection.
-/// After `stop`, this call waits up to `config.timeout` for requests being
+/// checks `stopping` every 20 ms and wakes the accept with a loopback
+/// connection. This then waits up to `config.timeout` for requests being
 /// answered, and returns. It does not wait for idle connections or open
 /// WebSockets, so a restart is quick: they close when the process ends.
-pub fn serve_until_with<S>(
+pub fn serve_until<A: Service>(
     listener: TcpListener,
-    router: Router<S>,
-    stop: Arc<AtomicBool>,
+    service: A,
+    stopping: Stopping,
     config: ServeConfig,
-) -> std::io::Result<()>
-where
-    S: Send + Sync + 'static,
-{
+) -> io::Result<()> {
     let wake = wake_address(listener.local_addr()?);
-    let watcher_stop = Arc::clone(&stop);
-    thread::spawn(move || {
-        while !watcher_stop.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
-    });
-    let router = Arc::new(router);
-    let active = Arc::new(AtomicUsize::new(0));
+    wake_when_stopping(wake, stopping.clone());
+    let service = Arc::new(service);
+    let open = Arc::new(AtomicUsize::new(0));
     let answering = Arc::new(AtomicUsize::new(0));
     loop {
-        let (stream, _) = match listener.accept() {
-            Ok(pair) => pair,
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        if stop.load(Ordering::SeqCst) {
+        if stopping.is_stopping() {
             break;
         }
-        if active.fetch_add(1, Ordering::SeqCst) >= config.max_connections {
-            active.fetch_sub(1, Ordering::SeqCst);
+        let counted = Counted::new(&open);
+        if open.load(Ordering::SeqCst) > config.max_connections {
             reject_busy(stream, config.timeout);
             continue;
         }
-        let router = Arc::clone(&router);
-        let active = Arc::clone(&active);
-        let stop = Arc::clone(&stop);
-        let answering = Arc::clone(&answering);
-        thread::spawn(move || {
-            let _ = handle_connection(stream, router, config, stop, answering);
-            active.fetch_sub(1, Ordering::SeqCst);
-        });
+        A::start(
+            Arc::clone(&service),
+            Connection {
+                stream,
+                config,
+                stopping: stopping.clone(),
+                answering: Arc::clone(&answering),
+                _open: counted,
+            },
+        );
     }
-    let deadline = Instant::now() + config.timeout;
-    while answering.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
+    let asked = Moment::now();
+    while answering.load(Ordering::SeqCst) > 0 && asked.elapsed() < config.timeout {
+        pause(Duration::from_millis(20));
     }
     Ok(())
 }
 
-/// Counts one request as being answered, until dropped.
-struct Answering(Arc<AtomicUsize>);
-
-impl Answering {
-    fn new(count: &Arc<AtomicUsize>) -> Answering {
-        count.fetch_add(1, Ordering::SeqCst);
-        Answering(Arc::clone(count))
-    }
-}
-
-impl Drop for Answering {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
+fn wake_when_stopping(address: SocketAddr, stopping: Stopping) {
+    spawn(move || {
+        while !stopping.is_stopping() {
+            pause(Duration::from_millis(20));
+        }
+        let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+    });
 }
 
 fn wake_address(local: SocketAddr) -> SocketAddr {
@@ -174,588 +178,92 @@ fn wake_address(local: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, local.port())
 }
 
-fn reject_busy(mut stream: TcpStream, timeout: Duration) {
+fn reject_busy(stream: TcpStream, timeout: Duration) {
     let _ = stream.set_write_timeout(Some(timeout));
+    let mut writer = Wire::new(stream);
     let mut response = error_response(StatusCode::SERVICE_UNAVAILABLE, "server busy");
     response.set_header("Connection", "close");
-    let _ = write_response(&mut stream, &response);
+    let _ = write_response(&mut writer, &response);
 }
 
-/// Reader that fails once a request deadline passes. Each read waits at most
-/// until the deadline, so a peer that trickles bytes cannot hold a
-/// connection past one timeout. After an upgrade there is no deadline, and
-/// the socket's own read timeout bounds each wait.
-struct DeadlineReader {
-    stream: TcpStream,
-    ends: Option<Instant>,
+/// Answer every request on `connection`, for [`routes!`](crate::routes).
+pub fn converse<A: Service>(service: &A, connection: Connection) {
+    // A connection that fails has nobody left to tell.
+    let _ = answer_all(service, connection);
 }
 
-impl Read for DeadlineReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(ends) = self.ends else {
-            return self.stream.read(buf);
-        };
-        let now = Instant::now();
-        if now >= ends {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline passed"));
-        }
-        self.stream.set_read_timeout(Some(ends - now))?;
-        self.stream.read(buf)
-    }
-}
-
-fn handle_connection<S>(
-    stream: TcpStream,
-    router: Arc<Router<S>>,
-    config: ServeConfig,
-    stop: Arc<AtomicBool>,
-    answering: Arc<AtomicUsize>,
-) -> Result<(), Error>
-where
-    S: Send + Sync + 'static,
-{
+fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Error> {
+    let Connection { stream, config, stopping, answering, _open } = connection;
     stream.set_write_timeout(Some(config.timeout))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(DeadlineReader {
-        stream,
-        ends: Some(Instant::now() + config.timeout),
-    });
+    let wire = Wire::new(stream);
+    let mut writer = wire.writer()?;
+    let mut reader = Buffered::new(wire);
     loop {
-        reader.get_mut().ends = Some(Instant::now() + config.timeout);
-        match read_request(&mut reader, &config.limits) {
-            Ok(mut request) => {
-                let answer = Answering::new(&answering);
-                let started = Instant::now();
-                let id = request_id(&request);
-                request.set_header(REQUEST_ID_HEADER, &id);
-                let mut response = router.call(&request);
-                let is_head = *request.method() == Method::Head;
-                if response.is_upgrade() {
-                    response.set_header(REQUEST_ID_HEADER, &id);
-                    log_request(&id, &request, &response, started);
-                    return hand_over(reader, writer, response, config, answer);
-                }
-                // HTTP/1.0 cannot read chunks, so a stream to it ends by close.
-                let framing = if request.version() == Version::Http10 {
-                    Framing::UntilClose
-                } else {
-                    Framing::Chunked
-                };
-                let ends_by_close =
-                    response.is_streaming() && !is_head && framing == Framing::UntilClose;
-                let keep_alive =
-                    request.keep_alive() && !stop.load(Ordering::SeqCst) && !ends_by_close;
-                response.set_header(REQUEST_ID_HEADER, &id);
-                set_connection_header(&mut response, keep_alive);
-                log_request(&id, &request, &response, started);
-                if is_head {
-                    write_response_head(&mut writer, &response)?;
-                } else if response.is_streaming() {
-                    // A failed stream returns here and closes the connection.
-                    write_streaming_response(&mut writer, response, framing)?;
-                } else {
-                    write_response(&mut writer, &response)?;
-                }
-                if !keep_alive {
-                    break;
-                }
-            }
-            Err(Error::UnexpectedEof) => break,
+        reader.source_mut().finish_within(config.timeout);
+        let mut request = match read_request(&mut reader, &config.limits) {
+            Ok(request) => request,
+            Err(Error::UnexpectedEof) => return Ok(()),
             Err(error) => {
-                let started = Instant::now();
-                let id = crate::request_id::new_request_id();
-                let mut response = error_from_http(&error);
-                response.set_header(REQUEST_ID_HEADER, &id);
-                log_error(&id, &error, &response, started);
-                let _ = write_response(&mut writer, &response);
-                break;
+                refuse(&mut writer, &error);
+                return Ok(());
             }
+        };
+        let id = request_id(&request);
+        request.set_header(REQUEST_ID_HEADER, &id);
+        let is_head = *request.method() == Method::Head;
+        let mut keep_alive = request.keep_alive() && !stopping.is_stopping();
+        let about = format!("request_id={id} method={} path={}", request.method().as_str(), request.uri().path());
+        let used = Arc::new(AtomicBool::new(false));
+        let line = Line {
+            reader,
+            used: Arc::clone(&used),
+            idle: config.websocket_idle,
+            about: about.clone(),
+            started: Moment::now(),
+            answering: Some(Counted::new(&answering)),
+            always: Vec::new(),
+            id: String::new(),
+        };
+        let started = line.started;
+        let mut call = Call::on(request, line);
+        let mut response = service.answer(&mut call);
+        if used.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // A handler that took the connection and then refused has dropped it.
+        let line = call.take_line();
+        keep_alive = keep_alive && line.is_some();
+        response.set_header(REQUEST_ID_HEADER, &id);
+        response.set_header("Connection", if keep_alive { "keep-alive" } else { "close" });
+        log_answer(&about, &response, started);
+        if is_head {
+            write_response_head(&mut writer, &response)?;
+        } else {
+            write_response(&mut writer, &response)?;
+        }
+        match line {
+            Some(line) if keep_alive => reader = line.reader,
+            _ => return Ok(()),
         }
     }
-    Ok(())
 }
 
-/// Write the `101` head, then give the connection to the upgrade handler.
-fn hand_over(
-    mut reader: BufReader<DeadlineReader>,
-    mut writer: TcpStream,
-    mut response: Response,
-    config: ServeConfig,
-    answer: Answering,
-) -> Result<(), Error> {
-    let Some(on_upgrade) = response.take_upgrade() else {
-        return Ok(());
-    };
-    write_response(&mut writer, &response)?;
-    drop(answer);
-    reader.get_mut().ends = None;
-    reader.get_ref().stream.set_read_timeout(Some(config.websocket_idle))?;
-    let closer = writer.try_clone()?;
-    on_upgrade.run(Upgraded::new(reader, writer, move || {
-        let _ = closer.shutdown(Shutdown::Both);
-    }));
-    Ok(())
-}
-
-fn set_connection_header(response: &mut Response, keep_alive: bool) {
-    if keep_alive {
-        response.set_header("Connection", "keep-alive");
-    } else {
-        response.set_header("Connection", "close");
-    }
-}
-
-/// Edge error response. Socket and IO details stay in the log.
-fn error_from_http(error: &Error) -> Response {
+/// Answer a request that could not be read. Socket and IO details stay in the
+/// log.
+fn refuse(writer: &mut Wire, error: &Error) {
     let status = StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
     let message = match error {
         Error::Io(_) => "server error".to_string(),
-        other => other.to_string(),
+        other => shown(other),
     };
+    let id = new_request_id();
     let mut response = error_response(status, &message);
     response.set_header("Connection", "close");
-    response
+    response.set_header(REQUEST_ID_HEADER, &id);
+    log(&format!("request_id={id} error=\"{}\" status={}", shown(error), status.as_u16()));
+    let _ = write_response(writer, &response);
 }
 
-fn log_request(id: &str, request: &Request, response: &Response, started: Instant) {
-    eprintln!(
-        "request_id={id} method={} path={} status={} duration_ms={}",
-        request.method().as_str(),
-        request.uri().path(),
-        response.status().as_u16(),
-        started.elapsed().as_millis()
-    );
-}
-
-fn log_error(id: &str, error: &Error, response: &Response, started: Instant) {
-    eprintln!(
-        "request_id={id} error=\"{error}\" status={} duration_ms={}",
-        response.status().as_u16(),
-        started.elapsed().as_millis()
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Json, Path};
-    use std::io::{Read, Write};
-    use std::time::Duration;
-
-    fn health() -> &'static str {
-        "ok"
-    }
-
-    #[test]
-    fn stopping_waits_for_answers_and_not_for_idle_connections() {
-        fn slow() -> &'static str {
-            thread::sleep(Duration::from_millis(400));
-            "done"
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopper = Arc::clone(&stop);
-        let server = thread::spawn(move || {
-            serve_until(listener, Router::new().get("/slow", slow), stop).unwrap();
-        });
-        let _idle = TcpStream::connect(address).unwrap();
-        let mut asking = TcpStream::connect(address).unwrap();
-        asking.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
-        thread::sleep(Duration::from_millis(150));
-        let stopped = Instant::now();
-        stopper.store(true, Ordering::SeqCst);
-        server.join().unwrap();
-        assert!(stopped.elapsed() < Duration::from_secs(5));
-        let mut answer = String::new();
-        asking.read_to_string(&mut answer).unwrap();
-        assert!(answer.ends_with("done"), "{answer}");
-    }
-
-    #[test]
-    fn serves_health_on_a_free_port() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            serve_until(listener, router, stop_flag).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client
-            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut body = String::new();
-        client.read_to_string(&mut body).unwrap();
-        stop.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(50));
-        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(body.to_ascii_lowercase().contains("x-request-id:"));
-        assert!(body.ends_with("ok"));
-    }
-
-    fn streamed() -> Response {
-        let mut parts = vec![b"<p>shell</p>".to_vec(), b"<p>late</p>".to_vec()].into_iter();
-        let mut response = Response::streaming(StatusCode::OK, move || parts.next().map(Ok));
-        response.set_header("Content-Type", "text/html; charset=utf-8");
-        response
-    }
-
-    fn exchange(router: Router, request: &[u8]) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        thread::spawn(move || {
-            serve_until(listener, router, stop_flag).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.write_all(request).unwrap();
-        let mut body = String::new();
-        client.read_to_string(&mut body).unwrap();
-        stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", port));
-        body
-    }
-
-    #[test]
-    fn streams_chunks_to_http11_clients() {
-        let body = exchange(
-            Router::new().get("/page", streamed),
-            b"GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        );
-        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(body.contains("Transfer-Encoding: chunked\r\n"));
-        assert!(body.to_ascii_lowercase().contains("x-request-id:"));
-        assert!(body.ends_with("\r\n\r\nc\r\n<p>shell</p>\r\nb\r\n<p>late</p>\r\n0\r\n\r\n"));
-    }
-
-    #[test]
-    fn streams_raw_to_http10_clients_and_closes() {
-        let body = exchange(
-            Router::new().get("/page", streamed),
-            b"GET /page HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
-        );
-        assert!(!body.contains("Transfer-Encoding"));
-        assert!(body.contains("Connection: close\r\n"));
-        assert!(body.ends_with("\r\n\r\n<p>shell</p><p>late</p>"));
-    }
-
-    #[test]
-    fn head_of_a_stream_has_no_body() {
-        let body = exchange(
-            Router::new().get("/page", streamed),
-            b"HEAD /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        );
-        assert!(body.contains("Transfer-Encoding: chunked\r\n"));
-        assert!(body.ends_with("\r\n\r\n"));
-    }
-
-    #[derive(json::FromJson, json::ToJson, json::Schema)]
-    struct Task {
-        title: String,
-        done: bool,
-    }
-
-    fn rename(Path(id): Path<String>, Json(task): Json<Task>) -> (StatusCode, Json<Task>) {
-        let title = format!("{id}: {}", task.title);
-        (StatusCode::CREATED, Json(Task { title, done: task.done }))
-    }
-
-    #[test]
-    fn typed_handlers_serve_json() {
-        let body = exchange(
-            Router::new().post("/tasks/{id}", rename),
-            b"POST /tasks/7 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"title\":\"ship\",\"done\":true}",
-        );
-        assert!(body.starts_with("HTTP/1.1 201 Created\r\n"));
-        assert!(body.ends_with(r#"{"title":"7: ship","done":true}"#));
-    }
-
-    #[test]
-    fn typed_handlers_reject_bad_shapes() {
-        let body = exchange(
-            Router::new().post("/tasks/{id}", rename),
-            b"POST /tasks/7 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"title\":\"ship\",\"done\":1}",
-        );
-        assert!(body.starts_with("HTTP/1.1 422 Unprocessable Content\r\n"));
-        assert!(body.contains("$.done: expected a bool"));
-    }
-
-    #[test]
-    fn serve_until_stops_without_another_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            serve_until(listener, router, stop_flag).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        stop.store(true, Ordering::SeqCst);
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn echoes_a_caller_request_id() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            serve_until(listener, router, stop_flag).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client
-            .write_all(
-                b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: caller-1\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
-        let mut body = String::new();
-        client.read_to_string(&mut body).unwrap();
-        stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", port));
-        assert!(body.to_ascii_lowercase().contains("x-request-id: caller-1"));
-    }
-
-    #[test]
-    fn rejects_headers_over_the_configured_cap() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            let mut config = ServeConfig::new();
-            config.limits = Limits::with_caps(32, 1024);
-            config.timeout = Duration::from_secs(2);
-            serve_until_with(listener, router, stop_flag, config).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client
-            .write_all(
-                b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Long: abcdefghijklmnopqrstuvwxyz\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
-        let mut body = String::new();
-        client.read_to_string(&mut body).unwrap();
-        stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", port));
-        assert!(body.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
-        assert!(body.contains("\"error\""));
-        assert!(body.to_ascii_lowercase().contains("x-request-id:"));
-    }
-
-    #[test]
-    fn times_out_idle_connections() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            let mut config = ServeConfig::new();
-            config.timeout = Duration::from_millis(150);
-            serve_until_with(listener, router, stop_flag, config).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        thread::sleep(Duration::from_millis(400));
-        let mut body = String::new();
-        let _ = client.read_to_string(&mut body);
-        stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(("127.0.0.1", port));
-        assert!(body.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
-        assert!(body.contains("\"error\""));
-    }
-
-    #[test]
-    fn trickled_headers_hit_the_request_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            let mut config = ServeConfig::new();
-            config.timeout = Duration::from_millis(300);
-            serve_with(listener, router, config).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let started = Instant::now();
-        for byte in b"GET /health HTTP/1.1\r\nHost: x\r\n" {
-            if client.write_all(&[*byte]).is_err() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        let mut body = String::new();
-        let _ = client.read_to_string(&mut body);
-        assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(body.starts_with("HTTP/1.1 408 Request Timeout\r\n"));
-    }
-
-    #[test]
-    fn extra_connections_get_503() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            let mut config = ServeConfig::new();
-            config.max_connections = 1;
-            config.timeout = Duration::from_secs(2);
-            serve_with(listener, router, config).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let _held = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let mut body = String::new();
-        let _ = second.read_to_string(&mut body);
-        assert!(body.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
-    }
-
-    #[test]
-    fn head_returns_headers_without_a_body() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            serve(listener, router).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client
-            .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut body = String::new();
-        client.read_to_string(&mut body).unwrap();
-        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(body.contains("Content-Length: 2\r\n"));
-        assert!(body.ends_with("\r\n\r\n"));
-    }
-
-    #[test]
-    fn stop_waits_for_an_open_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            let router = Router::new().get("/health", health);
-            serve_until(listener, router, stop_flag).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n").unwrap();
-        thread::sleep(Duration::from_millis(50));
-        stop.store(true, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(100));
-        client.write_all(b"\r\n").unwrap();
-        let mut body = String::new();
-        client.read_to_string(&mut body).unwrap();
-        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(body.contains("Connection: close\r\n"));
-        handle.join().unwrap();
-    }
-
-    fn echo(ws: crate::ws::WebSocketUpgrade) -> Response {
-        ws.on_upgrade(|mut socket| {
-            let pusher = socket.sender();
-            thread::spawn(move || {
-                let _ = pusher.send(crate::ws::Message::Text("pushed".to_string()));
-            });
-            while let Some(Ok(message)) = socket.recv() {
-                if let crate::ws::Message::Text(text) = message {
-                    let _ = socket.send(crate::ws::Message::Text(format!("echo {text}")));
-                }
-            }
-        })
-    }
-
-    fn open_socket(port: u16) -> (TcpStream, BufReader<TcpStream>) {
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let hello = client_frame(http::ws::OpCode::Text, b"hi");
-        let mut request = b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
-        request.extend_from_slice(&hello);
-        client.write_all(&request).unwrap();
-        let mut reader = BufReader::new(client.try_clone().unwrap());
-        let mut head = String::new();
-        loop {
-            let mut line = String::new();
-            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-            head.push_str(&line);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"), "{head}");
-        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
-        assert!(head.contains("Connection: Upgrade\r\n"));
-        assert!(!head.contains("Content-Length"));
-        (client, reader)
-    }
-
-    fn client_frame(opcode: http::ws::OpCode, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        http::ws::write_frame(&mut out, &http::ws::Frame::new(opcode, payload.to_vec()), Some([1, 2, 3, 4])).unwrap();
-        out
-    }
-
-    fn start(router: Router, config: ServeConfig) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            serve_with(listener, router, config).unwrap();
-        });
-        thread::sleep(Duration::from_millis(50));
-        port
-    }
-
-    #[test]
-    fn websockets_echo_push_and_close() {
-        let port = start(Router::new().get("/live", echo), ServeConfig::new());
-        let (mut client, mut reader) = open_socket(port);
-        let mut texts = Vec::new();
-        for _ in 0..2 {
-            let frame = http::ws::read_frame(&mut reader, 1024, false).unwrap();
-            texts.push(String::from_utf8(frame.payload).unwrap());
-        }
-        texts.sort();
-        assert_eq!(texts, vec!["echo hi".to_string(), "pushed".to_string()]);
-        client.write_all(&client_frame(http::ws::OpCode::Close, &[0x03, 0xE8])).unwrap();
-        let close = http::ws::read_frame(&mut reader, 1024, false).unwrap();
-        assert_eq!(close.opcode, http::ws::OpCode::Close);
-        assert_eq!(close.payload, vec![0x03, 0xE8]);
-        let mut rest = Vec::new();
-        let _ = reader.read_to_end(&mut rest);
-        assert!(rest.is_empty());
-    }
-
-    #[test]
-    fn quiet_websockets_end_at_the_idle_limit() {
-        let mut config = ServeConfig::new();
-        config.websocket_idle = Duration::from_millis(200);
-        let port = start(Router::new().get("/live", echo), config);
-        let started = Instant::now();
-        let (_client, mut reader) = open_socket(port);
-        let mut rest = Vec::new();
-        let _ = reader.read_to_end(&mut rest);
-        assert!(started.elapsed() < Duration::from_secs(3));
-    }
-
-    #[test]
-    fn plain_requests_to_a_socket_route_get_426() {
-        let body = exchange(
-            Router::new().get("/live", echo),
-            b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        );
-        assert!(body.starts_with("HTTP/1.1 426 Upgrade Required\r\n"));
-    }
+pub(crate) fn log_answer(about: &str, response: &Response, started: Moment) {
+    log(&format!("{about} status={} duration_ms={}", response.status().as_u16(), started.elapsed().as_millis()));
 }

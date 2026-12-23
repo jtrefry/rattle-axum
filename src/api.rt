@@ -1,0 +1,38 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! What a service serves, read from its handlers' types.
+
+use json::Types;
+
+use crate::operation::Operation;
+
+/// Every route of a service. [`api`](crate::api) makes one.
+pub struct Api {
+    pub(crate) operations: Vec<Operation>,
+    pub(crate) types: Types,
+    pub(crate) problems: Vec<String>,
+    /// Every route that is not public needs a Bearer key.
+    pub keyed: bool,
+}
+
+impl Api {
+    pub(crate) fn new() -> Api {
+        Api { operations: Vec::new(), types: Types::new(), problems: Vec::new(), keyed: false }
+    }
+
+    /// What every route takes and answers, in the order they were written.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    /// The named types those routes use.
+    pub fn types(&self) -> &Types {
+        &self.types
+    }
+
+    /// What is wrong with the routes. A server with a problem does not start.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+}

@@ -1,0 +1,157 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! The route table.
+
+use std::sync::Arc;
+
+use http::{Request, Response};
+
+use crate::api::Api;
+use crate::call::Call;
+use crate::serve::Connection;
+
+/// An app that answers requests. [`routes!`](crate::routes) writes the impl.
+pub trait Service: Send + Sync + Sized + 'static {
+    /// Answer one call.
+    fn answer(&self, call: &mut Call) -> Response;
+
+    /// Add every route to `api`.
+    fn describe(api: &mut Api);
+
+    /// Serve `connection` on a thread of its own.
+    fn start(service: Arc<Self>, connection: Connection);
+}
+
+/// What `A` serves: its routes, and the types they take and answer.
+pub fn api<A: Service>() -> Api {
+    let mut api = Api::new();
+    A::describe(&mut api);
+    api
+}
+
+/// Answer `request` without a network, such as in a test.
+pub fn call<A: Service>(app: &A, request: &Request) -> Response {
+    app.answer(&mut Call::new(request.clone()))
+}
+
+/// The routes of an app, and who may call them.
+///
+/// ```rust
+/// #[derive(Clone)]
+/// struct App { tasks: Arc<Tasks> }
+///
+/// routes! { App {
+///     /// Whether the process answers
+///     GET "/health" public => health,
+///     /// Read one task
+///     GET "/tasks/{id}" => show,
+///     /// Rename a task
+///     PUT "/tasks/{id}" => rename,
+/// } }
+/// ```
+///
+/// `App` is the state: a handler gets it with `State<App>`. The comment on a
+/// route is its documentation, and its handler's types are the rest.
+///
+/// A request that can change something, from a page on another site, is
+/// refused before any handler.
+///
+/// These stop the build:
+///
+/// - A route that is not `public`, and whose handler does not start with a
+///   [`Caller`](crate::Caller), such as `SignedIn`.
+/// - A route that can never run, since an earlier one takes its requests.
+/// - With `#![never_panics]` in the app, a handler that could panic.
+#[macro_export]
+macro_rules! routes {
+    ($state:ty { $($routes:tt)* }) => {
+        $crate::service! { $state, signed_in, $crate::refuse_cross_site, { $($routes)* } }
+    };
+}
+
+/// [`routes!`](crate::routes) for a framework: with who may call a route that
+/// is not public (`signed_in` or `keyed`), and what runs before every call. That
+/// can refuse, [`Call::lock`](crate::Call::lock) all but the public routes, or
+/// give every response a header with [`Call::always`](crate::Call::always).
+#[macro_export]
+macro_rules! service {
+    ($state:ty, $rule:ident, $before:path, {
+        $($(#[doc = $doc:literal])* $method:ident $path:literal $($access:ident)? => $handler:path),* $(,)?
+    }) => {
+        impl $crate::Service for $state {
+            fn answer(&self, call: &mut $crate::Call) -> $crate::http::Response {
+                let response = match $before(self, call) {
+                    Some(refusal) => refusal,
+                    None => $crate::Routes::route(self, call),
+                };
+                call.finish(response)
+            }
+
+            fn describe(api: &mut $crate::Api) {
+                api.keyed = $crate::is_keyed!($rule);
+                $(
+                    $crate::who!($rule $($access)?; $crate::found::<$state, _, _>(&$handler))
+                        .describe::<$state>(api, $crate::method!($method), $path, &[$($doc),*]);
+                )*
+            }
+
+            fn start(service: std::sync::Arc<$state>, connection: $crate::Connection) {
+                $crate::spawn(move || $crate::converse(service.as_ref(), connection));
+            }
+        }
+
+        impl $crate::Routes for $state {
+            fn route(&self, call: &mut $crate::Call) -> $crate::http::Response {
+                let mut path_fits = false;
+                $(
+                    if call.fits($path) {
+                        path_fits = true;
+                        if call.asks($crate::method!($method)) {
+                            return $crate::who!($rule $($access)?; $crate::found::<$state, _, _>(&$handler))
+                                .answer::<$state>(call, self, $path);
+                        }
+                    }
+                )*
+                call.missing(path_fits)
+            }
+        }
+
+        const _: () = {
+            const ROUTES: &[&str] = &[$(concat!(stringify!($method), " ", $path)),*];
+            $($crate::an_earlier_route_takes_its_requests(ROUTES, concat!(stringify!($method), " ", $path));)*
+        };
+    };
+}
+
+/// Finds the route for a call. [`service!`](crate::service) writes the impl.
+pub trait Routes {
+    /// Answer `call` from the route that fits it.
+    fn route(&self, call: &mut Call) -> Response;
+}
+
+/// A method's name, for [`service!`](crate::service).
+#[macro_export]
+macro_rules! method {
+    (GET) => { "GET" };
+    (POST) => { "POST" };
+    (PUT) => { "PUT" };
+    (PATCH) => { "PATCH" };
+    (DELETE) => { "DELETE" };
+    ($other:ident) => { compile_error!("a route starts with GET, POST, PUT, PATCH, or DELETE") };
+}
+
+/// Who may call a route, for [`service!`](crate::service).
+#[macro_export]
+macro_rules! who {
+    ($rule:ident public; $found:expr) => { $found.public() };
+    ($rule:ident; $found:expr) => { $found.$rule() };
+    ($rule:ident $other:ident; $found:expr) => { compile_error!("after a route's path, write `public` or nothing") };
+}
+
+/// Whether a rule needs a key, for [`service!`](crate::service).
+#[macro_export]
+macro_rules! is_keyed {
+    (keyed) => { true };
+    (signed_in) => { false };
+}

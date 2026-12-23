@@ -3,7 +3,10 @@
 
 //! Cross-site request checks from standard browser headers.
 
-use http::{HeaderMap, Method, Request};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+
+use crate::call::Call;
+use crate::response::error_response;
 
 /// Whether `request` may change state: a safe method, or headers that show it
 /// came from this origin or from no page at all.
@@ -12,6 +15,20 @@ pub fn same_origin(request: &Request) -> bool {
         return true;
     }
     same_origin_headers(request.headers())
+}
+
+/// Refuse a call that can change state and comes from a page on another site,
+/// for [`routes!`](crate::routes).
+///
+/// For any method but GET, HEAD, and OPTIONS, a `Sec-Fetch-Site` header must
+/// say `same-origin` or `none`, and an `Origin` header must match the `Host`.
+/// Browsers send at least one of them on such requests. A request with
+/// neither, such as one from curl or another server, passes.
+pub fn refuse_cross_site<A>(_app: &A, call: &mut Call) -> Option<Response> {
+    if same_origin(call.request()) {
+        return None;
+    }
+    Some(error_response(StatusCode::FORBIDDEN, "cross-site request refused"))
 }
 
 /// Whether the browser headers show a request from this origin or from no
@@ -43,8 +60,7 @@ pub(crate) fn same_origin_headers(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Router;
-    use http::{StatusCode, Uri, Version};
+    use http::{Uri, Version};
 
     fn request(method: Method, pairs: &[(&str, &str)]) -> Request {
         let mut headers = HeaderMap::new();
@@ -71,17 +87,5 @@ mod tests {
         assert!(!same_origin(&request(Method::Post, &[("Origin", "null")])));
         assert!(!same_origin(&request(Method::Put, &[("Sec-Fetch-Site", "cross-site")])));
         assert!(!same_origin(&request(Method::Post, &[("Sec-Fetch-Site", "same-site"), ("Origin", "https://app.test")])));
-    }
-
-    #[test]
-    fn the_router_answers_403() {
-        fn save() -> &'static str {
-            "saved"
-        }
-        let router = Router::new().post("/save", save).require_same_origin();
-        let refused = router.call(&request(Method::Post, &[("Origin", "https://evil.test")]));
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        let allowed = router.call(&request(Method::Post, &[("Origin", "https://app.test")]));
-        assert_eq!(allowed.body(), b"saved");
     }
 }

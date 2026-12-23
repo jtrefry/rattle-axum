@@ -1,0 +1,20 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! What stops a build. The compiler's error names the function that panicked,
+//! and not its message, so the name says what is wrong.
+
+#![dialect(Rattle)]
+
+use crate::path::can_run;
+
+/// Stop the build if one of `routes` before `route` takes all its requests.
+/// Only [`routes!`](crate::routes) calls it, in the compiler.
+#[partial]
+pub const fn an_earlier_route_takes_its_requests(routes: &[&str], route: &str)
+    panics_only_if { ⊤ }
+{
+    if !can_run(routes, route) {
+        panic!();
+    }
+}

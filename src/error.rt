@@ -4,7 +4,9 @@
 //! The error a handler returns.
 
 use http::{Response, StatusCode};
+use json::Types;
 
+use crate::operation::Operation;
 use crate::response::{error_response, IntoResponse};
 
 /// A refusal: a status and a message that is safe to show the caller.
@@ -78,6 +80,8 @@ impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         error_response(self.status, &self.message)
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 /// So an extractor can use `?` on a [`HttpError`].

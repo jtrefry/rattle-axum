@@ -28,17 +28,6 @@ pub fn token_allowed(token: &str, keys: &[String]) -> bool {
         .fold(false, |found, key| ct_eq(&sha256(key.as_bytes()), &wanted) | found)
 }
 
-/// True when the segments of `path` start with the segments of `prefix`.
-/// Empty segments are skipped, the same way routes match, so `//notes/n1`
-/// is protected by `/notes`.
-pub fn path_protected(path: &str, prefix: &str) -> bool {
-    let mut parts = path.split('/').filter(|part| !part.is_empty());
-    prefix
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .all(|want| parts.next() == Some(want))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,21 +75,5 @@ mod tests {
         for token in ["first-ke", "first-keyx", "First-key", "second-key ", "", "first-keysecond-key"].iter() {
             assert!(!token_allowed(token, &keys), "accepted {token:?}");
         }
-    }
-
-    #[test]
-    fn prefix_covers_the_path_and_children() {
-        assert!(path_protected("/notes", "/notes"));
-        assert!(path_protected("/notes/n1", "/notes"));
-        assert!(!path_protected("/health", "/notes"));
-        assert!(!path_protected("/notesx", "/notes"));
-    }
-
-    #[test]
-    fn prefix_covers_paths_with_empty_segments() {
-        assert!(path_protected("//notes/n1", "/notes"));
-        assert!(path_protected("/notes//n1", "/notes"));
-        assert!(path_protected("/notes/", "/notes"));
-        assert!(path_protected("/anything", "/"));
     }
 }

@@ -1,6 +1,6 @@
 # rattle-axum
 
-Axum-shaped HTTP routing and `serve` for [Rattle](https://github.com/anthropics/rattle).
+Routes, extractors, and an HTTP server for [Rattle](https://github.com/anthropics/rattle).
 
 This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny-api). Goals, architecture, and coding patterns live in that repository:
 
@@ -8,31 +8,19 @@ This library is part of [Rattle Tiny API](https://github.com/jtrefry/rattle-tiny
 - [Coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md)
 - [Library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md)
 
-The public names follow the Rust [`axum`](https://docs.rs/axum) crate.
+The names follow the Rust [`axum`](https://docs.rs/axum) crate where the two do the same thing. Routes differ: they are one table that the compiler checks.
 
-## Public API
-
-This slice covers:
-
-- `Router`, with `from_state`, `get`, `post`, `put`, and `delete`, then `doc` and `public` for the route just added
-- `Router::closed`, `require_key`, and `check`, so a route that forgets to check its caller stops the server from starting
-- `Router::openapi`, an OpenAPI 3.1 document made from the handlers' types, and `Router::operations` to make other things from them
-- Handlers as functions of up to six extractors, in any order, that return a type that becomes a response
-- Extractors `State`, `Path<String>`, `Path<Params>`, `Query`, `Json<T>`, `HeaderMap`, `Method`, and `Uri`, through the `FromRequest` trait
-- `IntoResponse` for text, `Json<T>` of any `ToJson` type, status codes, `(StatusCode, R)`, `Result<T, E>`, and `Response`, including streamed responses
-- `HttpError`, the error a handler returns: `HttpError::not_found("no such task")` answers `404` with `{"error":"no such task"}`
-- `.messages::<Takes, Sends>()`, to describe what a WebSocket route takes and sends
-- `with`, to set a cookie or a header on a typed reply
-- `run`, which checks the router, listens, and stops cleanly on `SIGINT` or `SIGTERM`. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`
-- `serve`, `serve_with`, `serve_until`, and `serve_until_with`. `serve_until` returns after `stop` is set.
-- `ServeConfig` for header and body caps, a connection timeout, and a WebSocket idle limit
-- `ws::WebSocketUpgrade`, `ws::WebSocket`, `ws::WebSocketSender`, `ws::Message`, `ws::CloseFrame`, and `ws::RateLimit` for WebSockets
-- Request IDs on `x-request-id`, plus a request log line on stderr
-- `Router::require_bearer` for Bearer checks on a path prefix. Missing or unknown keys get `401`. An empty key list rejects every request under that prefix. Keys are compared as SHA-256 digests in constant time, using [`rattle-crypto`](https://github.com/jtrefry/rattle-crypto), so timing reveals neither a key nor its length.
-
-Build a `Router`, attach routes, share state with `State`, and start the server with `run`.
+## An app
 
 ```rust
+#![dialect(Rust)]
+#![never_panics]
+
+/// The app's state.
+struct App {
+    tasks: Tasks,
+}
+
 #[derive(FromJson, ToJson, Schema)]
 struct Task {
     /// What to do.
@@ -40,56 +28,126 @@ struct Task {
     done: bool,
 }
 
+fn health() -> &'static str {
+    "ok"
+}
+
 fn update(
-    State(db): State<Db>,
+    SignedIn(me): SignedIn,
     Path(id): Path<String>,
+    State(app): State<App>,
     Json(task): Json<Task>,
 ) -> Result<Json<Task>, HttpError> {
-    db.save(&id, task).map(Json).ok_or_else(|| HttpError::not_found("no such task"))
+    app.tasks.save(&me, &id, task).map(Json).ok_or_else(|| HttpError::not_found("no such task"))
 }
 
-let router = Router::from_state(db)
-    .get("/health", health).public()
-    .put("/tasks/{id}", update).doc("Change a task")
-    .require_key(keys)
-    .closed();
-axum::run(address, router, ServeConfig::new())
+routes! { App {
+    /// Whether the process answers
+    GET "/health" public => health,
+    /// Change a task
+    PUT "/tasks/{id}" => update,
+} }
+
+fn main() -> ExitCode {
+    axum::exit(axum::run(App::new(), address, ServeConfig::new()))
+}
 ```
 
-Every JSON type derives `Schema`, so the types are the documentation: nothing lists the routes a second time. In a `closed` router each route must need a key, take an extractor that signs the caller in, or say `.public()`. Write an extractor for signed-in callers by implementing `FromRequest`, and set `operation.guarded = true` in its `describe`.
+`State<App>` needs `App: Clone`, so keep shared data in an `Arc`.
 
-Extractors run in argument order, and the first one that fails answers the request. `Json<T>` needs `Content-Type: application/json` and answers `415` without it, which also keeps plain cross-site form posts out. It answers `400` for text that is not JSON, and `422` for JSON that does not fit `T`, with the failing path in the error, such as `{"error":"$.done: expected a bool"}`. Implement `FromRequest` to add an extractor.
+## What the build refuses
 
-A handler that returns `Response::streaming` sends its body as it is produced: chunked to HTTP/1.1 clients, and raw then closed to HTTP/1.0 clients. If the stream fails, the connection closes with the body unfinished. This crate re-exports `http` and `json`. Edge errors such as invalid JSON, oversized requests, timeouts, `404`, and `405` use the JSON error body. `serve` reuses a valid caller `x-request-id` or mints one, writes that header on the response, and logs method, path, status, and duration.
+- **A route that nobody guards.** Unless a route says `public`, its handler's first argument must be a `Caller`, an extractor that signs the caller in. `SignedIn` from [`rattle-web`](https://github.com/jtrefry/rattle-web) is one. To write your own, implement `FromRequest` and `Caller`. The error says that the arguments don't implement `StartsWithCaller`.
+- **A route that can never run**, since an earlier one takes all its requests. The error names `an_earlier_route_takes_its_requests`.
+- **A handler that could crash the server.** `#![never_panics]` at the top of the app covers every function in it, and this library is proved the same way. An index that may be out of range, a sum that may overflow, or an `unwrap` stops the build at its line. Write `get`, `saturating_add`, or `?`. Copy `proofs/Lib.antt` from this repo into the app, which lets the compiler prove ordinary code by itself.
 
-## WebSockets
+`refused/` has a small app for each, and `refused/check.sh` checks that the build refuses them.
 
-Take a `WebSocketUpgrade` in a handler and answer with `on_upgrade`. The callback runs on the connection's thread and owns the socket until it returns.
+## What needs no code
+
+- A request that can change something, from a page on another site, gets `403`. A WebSocket from another site does too.
+- Every error is JSON: `{"error":"not found"}`.
+- Header and body sizes, the time to send a request, and the number of connections are capped. `ServeConfig` changes the caps.
+- Each request has an ID, in the `x-request-id` header and in the log.
+- `run` stops cleanly on `SIGINT` or `SIGTERM`: it finishes the requests it has. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`.
+- `axum::api::<App>()` lists the routes and their types, and `.openapi(title, version)` makes an OpenAPI 3.1 document of them. Nothing lists the routes a second time.
+
+## Handlers
+
+A handler is a function of up to six extractors. They run in order, and the first that fails answers.
+
+| Take | To get |
+|---|---|
+| `State<App>` | A clone of the app's state |
+| `Path<T>` | What the path's `{names}` hold: a string, a number, or a tuple of up to three. A value that does not fit gets `404`. |
+| `Query<T>`, `Form<T>` | A struct that derives `FromForm` |
+| `Json<T>` | A type that derives `FromJson` and `Schema`. `415` without `Content-Type: application/json`, `400` for text that is not JSON, `422` with the failing path, such as `$.done: expected a bool` |
+| `Cookies`, `HeaderMap`, `Method`, `Uri` | Those parts of the request |
+| `Stream` | A body sent in parts |
+| `WebSocketUpgrade<Takes, Sends>` | A WebSocket |
+
+It returns text, `Json<T>`, a status, `(status, reply)`, a `Response`, or a `Result` of one with an `HttpError`, such as `HttpError::conflict("a title is needed")`. `with(reply).header(name, value).cookie(cookie)` adds to a reply.
+
+### Bodies in parts
 
 ```rust
-use axum::ws::{Message, WebSocketUpgrade};
-
-fn live(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(|mut socket| {
-        let pusher = socket.sender();
-        // Hand `pusher` to a game loop or another thread to push updates.
-        while let Some(Ok(message)) = socket.recv() {
-            if let Message::Text(text) = message {
-                let _ = socket.send(Message::Text(format!("echo {text}")));
-            }
-        }
-    })
+fn report(State(app): State<App>, stream: Stream) -> Result<Answered, HttpError> {
+    let mut parts = stream.start(Response::new(StatusCode::OK, Vec::new()))?;
+    for row in app.rows() {
+        parts.send(row.as_bytes())?;
+    }
+    parts.finish()
 }
-
-let router = Router::new().get("/live", live);
 ```
 
-- The extractor needs `GET` over HTTP/1.1 with `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`, and a valid key. A plain request gets `426`.
-- Browsers do not apply CORS to WebSockets, so a page on another site could open one with your cookies. A browser `Origin` that does not match `Host`, or a cross-site `Sec-Fetch-Site`, gets `403`. Clients that send no `Origin` are not browser pages and may connect.
-- `recv` joins fragments, answers pings, and finishes the close handshake. A message over the cap (64 KiB by default, set with `max_message_size`) closes with `1009`, bad UTF-8 with `1007`, and a protocol error with `1002`. Each returns the error once, and then `recv` returns `None`.
-- A peer may send 50 frames a second on average, with bursts of 100, pings included. Over that, the socket closes with `1008`. Change it with `rate_limit(RateLimit { per_second, burst })`.
-- `WebSocketSender` is `Clone` and writes whole frames under a lock, so many threads can push to one socket. `close` starts the close handshake, and `shutdown` drops the connection at once.
-- A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) gets `Error::Timeout` from `recv`, so clients should send a heartbeat more often than that. Each open socket holds a thread and counts toward `max_connections`. Stopping the server does not wait for open sockets.
+The connection closes after. If the handler stops early, the body is left unfinished, so the caller cannot mistake it for a whole one.
+
+### WebSockets
+
+```rust
+fn live(SignedIn(me): SignedIn, State(app): State<App>, upgrade: WebSocketUpgrade<Move, View>) -> Result<Answered, HttpError> {
+    if !app.has_room() {
+        return Err(HttpError::unavailable("the game is full"));
+    }
+    let mut socket = upgrade.accept()?;
+    app.join(&me, socket.sender());
+    while let Some(wanted) = socket.receive() {
+        app.play(&me, wanted);
+    }
+    Ok(Answered)
+}
+```
+
+- The handler may refuse until it calls `accept`. A plain request gets `426`.
+- `socket.sender()` can be cloned and used from any thread.
+- `receive` and `send_json` use the types that the route is documented with. `recv` and `send` use text and bytes.
+- A message over 64 KiB closes the socket. `max_message_size` changes that.
+- A peer may send 50 frames a second on average, with bursts of 100. `rate_limit` changes that.
+- A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) is closed, so clients should send a heartbeat more often than that.
+- Each open socket holds a thread and counts toward `max_connections`. Stopping the server does not wait for open sockets.
+
+## In place of the standard library
+
+These standard items may panic, so an app with `#![never_panics]` cannot use them:
+
+| Instead of | Use |
+|---|---|
+| `Mutex` | `axum::Mutex`, whose `lock()` returns the guard itself |
+| `thread::spawn` | `axum::spawn` |
+| `env::args` | `axum::argument(1)` |
+| `println!`, `eprintln!` | `axum::print`, `axum::log` |
+| `Instant`, `SystemTime::now` | `axum::Moment`, `axum::unix_time` |
+| `thread::sleep` | `axum::pause` |
+| `HashMap`, `BTreeMap` | `axum::Dict` |
+| Reading `/dev/urandom` | `axum::random_bytes::<32>()` |
+
+## Tests
+
+`axum::call(&app, &request)` answers a request without a network.
+
+## For a framework
+
+`service!` is `routes!` with a choice of who may call a route that is not public (`signed_in`, or `keyed` for one key for the whole service) and a function that runs before every call. That function can refuse, lock all but the public routes, or give every response a header with `call.always(name, value)`. [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) are built on it. Keys are compared as SHA-256 digests in constant time with `token_allowed`.
 
 ## Clone
 
@@ -109,7 +167,8 @@ git clone https://github.com/jtrefry/rattle-tiny-api.git
 ## Build and test
 
 ```
-bazel test //:axum_test
+bazel test //...
+refused/check.sh
 ```
 
 A faster unproved build of the library:

@@ -14,8 +14,8 @@ pub struct Operation {
     /// `GET`, `POST`, `PUT`, or `DELETE`.
     pub method: &'static str,
     /// The path pattern, such as `/snakes/{id}`.
-    pub path: String,
-    /// What the route does, from [`Router::doc`](crate::Router::doc).
+    pub path: &'static str,
+    /// What the route does, from the comment on the route.
     pub summary: String,
     /// Schema of the JSON body, when it takes one.
     pub body: Option<Value>,
@@ -23,28 +23,27 @@ pub struct Operation {
     pub answer: Option<Value>,
     /// The route opens a WebSocket.
     pub websocket: bool,
-    /// Schemas of the messages the WebSocket takes and sends, from
-    /// [`Router::messages`](crate::Router::messages).
+    /// Schemas of the messages the WebSocket takes and sends.
     pub messages: Option<(Value, Value)>,
-    /// An extractor refuses callers who are not signed in.
-    pub guarded: bool,
-    /// Marked with [`Router::public`](crate::Router::public).
+    /// Anybody may call it.
     pub public: bool,
+    /// How many values its handler takes from the path.
+    pub takes: usize,
 }
 
 impl Operation {
     /// A route nothing is known about yet.
-    pub fn new(method: &'static str, path: &str) -> Operation {
+    pub fn new(method: &'static str, path: &'static str) -> Operation {
         Operation {
             method,
-            path: path.to_string(),
+            path,
             summary: String::new(),
             body: None,
             answer: None,
             websocket: false,
             messages: None,
-            guarded: false,
             public: false,
+            takes: 0,
         }
     }
 

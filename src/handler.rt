@@ -1,208 +1,155 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! Handler functions stored on the router.
+//! Handlers: ordinary functions of extractors.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
-use http::Request;
+use http::Response;
 use json::Types;
 
-use crate::extract::{FromRequest, Params};
+use crate::api::Api;
+use crate::call::{unauthorized, Call};
+use crate::extract::FromRequest;
 use crate::operation::Operation;
+use crate::path::capture_count;
 use crate::response::IntoResponse;
 
-/// Type-erased handler.
-pub trait Handler<S>: Send + Sync {
-    /// Run the handler for `request`.
-    fn call(&self, request: &Request, params: &Params, state: &S) -> http::Response;
+/// A function whose arguments are all extractors ([`FromRequest`]), up to six
+/// of them:
+///
+/// ```rust
+/// fn update(SignedIn(me): Player, State(db): State<Db>, Json(task): Json<Task>) -> StatusCode
+/// ```
+///
+/// `T` only tells the impls apart; callers never name it.
+pub trait Handler<S, T> {
+    /// Run the handler. The first extractor to fail answers.
+    fn run(&self, call: &mut Call, state: &S) -> Response;
 
     /// Say what the handler takes and answers.
     fn describe(&self, operation: &mut Operation, types: &mut Types);
 }
 
-impl<S, F, R> Handler<S> for F
-where
-    F: Fn() -> R + Send + Sync,
-    R: IntoResponse,
-{
-    fn call(&self, _request: &Request, _params: &Params, _state: &S) -> http::Response {
-        self().into_response()
-    }
-
-    fn describe(&self, operation: &mut Operation, types: &mut Types) {
-        R::describe(operation, types);
-    }
-}
-
-/// Shared handler object.
-pub type SharedHandler<S> = Arc<dyn Handler<S>>;
-
-/// Anything the router accepts as a route handler.
+/// An extractor that says who is calling, and refuses everybody else.
 ///
-/// A function whose arguments are all extractors ([`FromRequest`]) is a
-/// handler, with up to six arguments in any order:
-///
-/// ```rust
-/// fn update(State(db): State<Db>, Path(id): Path<String>, Json(task): Json<Task>) -> StatusCode
-/// ```
-///
-/// So is a function with no arguments. `T` only tells the impls apart;
-/// callers never name it.
-pub trait IntoHandler<T, S> {
-    /// Box the handler for the route table.
-    fn into_handler(self) -> SharedHandler<S>;
-}
+/// Unless a route says `public`, its handler's first argument must be one, so
+/// nothing else about the request is read before the caller is known.
+pub trait Caller {}
 
-/// Marks a value that is already a [`Handler`].
-pub struct IsHandler;
+/// Arguments that start with a [`Caller`].
+pub trait StartsWithCaller {}
 
-impl<S, H> IntoHandler<IsHandler, S> for H
-where
-    H: Handler<S> + 'static,
-    S: 'static,
-{
-    fn into_handler(self) -> SharedHandler<S> {
-        shared(self)
-    }
-}
-
-/// A function of extractors, adapted to [`Handler`].
-pub struct Extracting<F, T> {
-    function: F,
-    arguments: PhantomData<fn() -> T>,
-}
-
-macro_rules! extracting_handler {
-    ($($argument:ident),+) => {
-        impl<S, F, R, $($argument),+> Handler<S> for Extracting<F, ($($argument,)+)>
+macro_rules! handler {
+    ($($argument:ident)*) => {
+        impl<S, Function, Reply, $($argument),*> Handler<S, ($($argument,)*)> for Function
         where
-            F: Fn($($argument),+) -> R + Send + Sync,
-            R: IntoResponse,
-            $($argument: FromRequest<S>,)+
+            Function: Fn($($argument),*) -> Reply,
+            Reply: IntoResponse,
+            $($argument: FromRequest<S>,)*
         {
-            #[allow(non_snake_case)]
-            fn call(&self, request: &Request, params: &Params, state: &S) -> http::Response {
+            #[allow(non_snake_case, unused_variables)]
+            fn run(&self, call: &mut Call, state: &S) -> Response {
                 $(
-                    let $argument = match $argument::from_request(request, params, state) {
+                    let $argument = match $argument::from_request(call, state) {
                         Ok(value) => value,
                         Err(response) => return response,
                     };
-                )+
-                (self.function)($($argument),+).into_response()
+                )*
+                self($($argument),*).into_response()
             }
 
             fn describe(&self, operation: &mut Operation, types: &mut Types) {
-                $($argument::describe(operation, types);)+
-                R::describe(operation, types);
-            }
-        }
-
-        impl<S, F, R, $($argument),+> IntoHandler<($($argument,)+), S> for F
-        where
-            F: Fn($($argument),+) -> R + Send + Sync + 'static,
-            R: IntoResponse + 'static,
-            S: 'static,
-            $($argument: FromRequest<S> + 'static,)+
-        {
-            fn into_handler(self) -> SharedHandler<S> {
-                shared(Extracting {
-                    function: self,
-                    arguments: PhantomData,
-                })
+                $($argument::describe(operation, types);)*
+                Reply::describe(operation, types);
             }
         }
     };
 }
 
-extracting_handler!(T1);
-extracting_handler!(T1, T2);
-extracting_handler!(T1, T2, T3);
-extracting_handler!(T1, T2, T3, T4);
-extracting_handler!(T1, T2, T3, T4, T5);
-extracting_handler!(T1, T2, T3, T4, T5, T6);
-
-/// Box a handler function.
-pub fn shared<S, H>(handler: H) -> SharedHandler<S>
-where
-    H: Handler<S> + 'static,
-    S: 'static,
-{
-    Arc::new(handler)
+macro_rules! starts_with_caller {
+    ($($rest:ident)*) => {
+        impl<First: Caller, $($rest),*> StartsWithCaller for (First, $($rest,)*) {}
+    };
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::extract::{Path, Query, State};
-    use http::{HeaderMap, Method, Request, StatusCode, Uri, Version};
+handler!();
+handler!(A);
+handler!(A B);
+handler!(A B C);
+handler!(A B C D);
+handler!(A B C D E);
+handler!(A B C D E F);
+starts_with_caller!();
+starts_with_caller!(B);
+starts_with_caller!(B C);
+starts_with_caller!(B C D);
+starts_with_caller!(B C D E);
+starts_with_caller!(B C D E F);
 
-    fn health() -> &'static str {
-        "ok"
+/// A handler in a route table, before it is known who may call it.
+pub struct Found<'a, H, T> {
+    handler: &'a H,
+    arguments: PhantomData<fn() -> T>,
+}
+
+/// Name a handler's argument types, for [`routes!`](crate::routes).
+pub fn found<S, T, H: Handler<S, T>>(handler: &H) -> Found<'_, H, T> {
+    Found { handler, arguments: PhantomData }
+}
+
+impl<'a, H, T> Found<'a, H, T> {
+    /// Anybody may call it.
+    pub fn public(self) -> Ready<'a, H, T> {
+        Ready { handler: self.handler, public: true, arguments: PhantomData }
     }
 
-    #[test]
-    fn function_handler_returns_ok() {
-        let handler = shared::<(), _>(health);
-        let request = Request::new(
-            Method::Get,
-            Uri::parse("/health").unwrap(),
-            Version::Http11,
-            HeaderMap::new(),
-            Vec::new(),
-        );
-        let response = handler.call(&request, &Vec::new(), &());
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body(), b"ok");
+    /// The service's key opens it.
+    pub fn keyed(self) -> Ready<'a, H, T> {
+        Ready { handler: self.handler, public: false, arguments: PhantomData }
     }
+}
 
-    fn get(path: &str) -> Request {
-        Request::new(
-            Method::Get,
-            Uri::parse(path).unwrap(),
-            Version::Http11,
-            HeaderMap::new(),
-            Vec::new(),
-        )
+impl<'a, H, T: StartsWithCaller> Found<'a, H, T> {
+    /// The handler itself knows its caller.
+    pub fn signed_in(self) -> Ready<'a, H, T> {
+        Ready { handler: self.handler, public: false, arguments: PhantomData }
     }
+}
 
-    #[test]
-    fn extractor_functions_become_handlers() {
-        fn show(State(prefix): State<String>, Path(name): Path<String>) -> String {
-            format!("{prefix} {name}")
+/// A handler that is ready to run.
+pub struct Ready<'a, H, T> {
+    handler: &'a H,
+    public: bool,
+    arguments: PhantomData<fn() -> T>,
+}
+
+impl<'a, H, T> Ready<'a, H, T> {
+    /// Answer `call`, whose path fits `path`.
+    pub fn answer<S>(self, call: &mut Call, state: &S, path: &str) -> Response
+    where
+        H: Handler<S, T>,
+    {
+        if call.is_locked() && !self.public {
+            return unauthorized();
         }
-        let handler: SharedHandler<String> = show.into_handler();
-        let params = vec![("name".to_string(), "ada".to_string())];
-        let response = handler.call(&get("/hello/ada"), &params, &"hello".to_string());
-        assert_eq!(response.body(), b"hello ada");
+        call.capture(path);
+        self.handler.run(call, state)
     }
 
-    #[test]
-    fn the_first_failing_extractor_answers() {
-        fn show(Path(name): Path<String>, State(prefix): State<String>) -> String {
-            format!("{prefix} {name}")
+    /// Add this route to `api`.
+    pub fn describe<S>(self, api: &mut Api, method: &'static str, path: &'static str, docs: &[&str])
+    where
+        H: Handler<S, T>,
+    {
+        let mut operation = Operation::new(method, path);
+        let lines: Vec<&str> = docs.iter().map(|line| line.trim()).collect();
+        operation.summary = lines.join(" ").trim().to_string();
+        operation.public = self.public;
+        self.handler.describe(&mut operation, &mut api.types);
+        if operation.takes > capture_count(path) {
+            api.problems.push(format!("{method} {path} captures too little for its handler's Path"));
         }
-        let handler: SharedHandler<String> = show.into_handler();
-        let response = handler.call(&get("/hello"), &Vec::new(), &"hello".to_string());
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn six_extractors_fit() {
-        fn all(
-            State(n): State<u8>,
-            Path(id): Path<String>,
-            Query(query): Query<Vec<(String, String)>>,
-            method: Method,
-            uri: Uri,
-            headers: HeaderMap,
-        ) -> String {
-            format!("{n} {id} {} {} {} {}", query.len(), method.as_str(), uri.path(), headers.len())
-        }
-        let handler: SharedHandler<u8> = all.into_handler();
-        let params = vec![("id".to_string(), "9".to_string())];
-        let response = handler.call(&get("/items/9?a=1"), &params, &4);
-        assert_eq!(response.body(), b"4 9 1 GET /items/9 0");
+        api.operations.push(operation);
     }
 }

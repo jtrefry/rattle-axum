@@ -1,0 +1,463 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Whole services, in memory and over the network.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use http::ws::{read_frame, write_frame, Frame, OpCode};
+use http::{Buffered, HeaderMap, Limits, Method, Request, Response, StatusCode, Uri, Version, Wire};
+
+use crate::ws::{Message, WebSocketUpgrade};
+use crate::{
+    api, bearer_token, call, routes, serve_until, service, token_allowed, with, Answered, Call, Caller, FromForm,
+    FromRequest, HttpError, IntoResponse, Json, JsonText, Operation, Path, Query, ServeConfig, State, Stopping, Stream,
+};
+
+#[derive(Clone)]
+struct App {
+    greeting: String,
+}
+
+fn app() -> App {
+    App { greeting: "hi".to_string() }
+}
+
+/// Whoever `X-Me` names.
+struct Me(String);
+
+impl Caller for Me {}
+
+impl<S> FromRequest<S> for Me {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Me, Response> {
+        match call.headers().get("x-me") {
+            Some(name) => Ok(Me(name.to_string())),
+            None => Err(HttpError::unauthorized("sign in").into()),
+        }
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut json::Types) {}
+}
+
+#[derive(json::FromJson, json::ToJson, json::Schema)]
+struct Task {
+    /// What others see.
+    title: String,
+    done: bool,
+}
+
+#[derive(FromForm)]
+struct Search {
+    q: String,
+    page: Option<u32>,
+}
+
+fn health() -> &'static str {
+    "ok"
+}
+
+fn slow() -> &'static str {
+    thread::sleep(Duration::from_millis(400));
+    "done"
+}
+
+fn hello(Path(name): Path<String>, State(app): State<App>) -> String {
+    format!("{} {name}", app.greeting)
+}
+
+fn sum(Path((a, b)): Path<(u32, u32)>) -> String {
+    a.saturating_add(b).to_string()
+}
+
+fn search(Query(search): Query<Search>) -> String {
+    format!("{} {}", search.q, search.page.unwrap_or(1))
+}
+
+fn rename(Me(me): Me, Path(id): Path<String>, Json(task): Json<Task>) -> Result<(StatusCode, Json<Task>), HttpError> {
+    if task.title.is_empty() {
+        return Err(HttpError::conflict("a title is needed"));
+    }
+    let title = format!("{me} {id}: {}", task.title);
+    Ok((StatusCode::CREATED, Json(Task { title, done: task.done })))
+}
+
+fn six(_me: Me, _a: State<App>, _b: Method, _c: Uri, _d: HeaderMap, _e: crate::Cookies) -> &'static str {
+    "six"
+}
+
+fn report(stream: Stream) -> Result<Answered, HttpError> {
+    let mut head = Response::new(StatusCode::OK, Vec::new());
+    head.set_header("Content-Type", "text/html; charset=utf-8");
+    let mut parts = stream.start(head)?;
+    parts.send(b"<p>shell</p>")?;
+    parts.send(b"<p>late</p>")?;
+    parts.finish()
+}
+
+fn echo(upgrade: WebSocketUpgrade) -> Result<Answered, HttpError> {
+    let mut socket = upgrade.accept()?;
+    let pusher = socket.sender();
+    crate::spawn(move || {
+        let _ = pusher.send(Message::Text("pushed".to_string()));
+    });
+    while let Some(Ok(message)) = socket.recv() {
+        if let Message::Text(text) = message {
+            let _ = socket.send(Message::Text(format!("echo {text}")));
+        }
+    }
+    Ok(Answered)
+}
+
+routes! { App {
+    /// Whether the process answers
+    GET "/health" public => health,
+    GET "/slow" public => slow,
+    GET "/hello/{name}" public => hello,
+    GET "/sum/{a}/{b}" public => sum,
+    GET "/search" public => search,
+    /// Rename a task,
+    /// and say who did
+    PUT "/tasks/{id}" => rename,
+    GET "/six" => six,
+    GET "/report" public => report,
+    /// Echo
+    GET "/live" public => echo,
+} }
+
+fn request(method: Method, path: &str, headers: &[(&str, &str)], body: &str) -> Request {
+    let mut all = HeaderMap::new();
+    for (name, value) in headers {
+        all.append(*name, *value).unwrap();
+    }
+    Request::new(method, Uri::parse(path).unwrap(), Version::Http11, all, body.as_bytes().to_vec())
+}
+
+fn get(path: &str) -> (u16, String) {
+    text(&call(&app(), &request(Method::Get, path, &[], "")))
+}
+
+fn text(response: &Response) -> (u16, String) {
+    (response.status().as_u16(), String::from_utf8(response.body().to_vec()).unwrap())
+}
+
+fn put_task(headers: &[(&str, &str)], body: &str) -> (u16, String) {
+    text(&call(&app(), &request(Method::Put, "/tasks/7", headers, body)))
+}
+
+const JSON: (&str, &str) = ("Content-Type", "application/json; charset=utf-8");
+
+#[test]
+fn routes_find_their_handlers() {
+    assert_eq!(get("/health"), (200, "ok".to_string()));
+    assert_eq!(get("/hello/ada"), (200, "hi ada".to_string()));
+    assert_eq!(get("//hello/ada"), (200, "hi ada".to_string()));
+    assert_eq!(get("/sum/2/40"), (200, "42".to_string()));
+    assert_eq!(get("/sum/2/x").0, 404);
+    assert_eq!(get("/search?q=a+b%21"), (200, "a b! 1".to_string()));
+    assert_eq!(get("/search?page=2").0, 422);
+    assert_eq!(get("/missing"), (404, r#"{"error":"not found"}"#.to_string()));
+    let posted = call(&app(), &request(Method::Post, "/health", &[], ""));
+    assert_eq!(text(&posted), (405, r#"{"error":"method not allowed"}"#.to_string()));
+}
+
+#[test]
+fn a_route_that_is_not_public_needs_its_caller_first() {
+    // The body is wrong too, but the caller is checked before it.
+    assert_eq!(put_task(&[], "nonsense"), (401, r#"{"error":"sign in"}"#.to_string()));
+    let me = ("X-Me", "ada");
+    assert_eq!(put_task(&[me], r#"{"title":"ship","done":true}"#).0, 415);
+    assert_eq!(put_task(&[me, JSON], "{").0, 400);
+    let (status, body) = put_task(&[me, JSON], r#"{"title":"ship","done":1}"#);
+    assert_eq!(status, 422);
+    assert!(body.contains("$.done: expected a bool"));
+    assert_eq!(put_task(&[me, JSON], r#"{"title":"","done":true}"#).0, 409);
+    assert_eq!(
+        put_task(&[me, JSON], r#"{"title":"ship","done":true}"#),
+        (201, r#"{"title":"ada 7: ship","done":true}"#.to_string())
+    );
+    let evil = ("Origin", "https://evil.test");
+    assert_eq!(put_task(&[me, JSON, evil], r#"{"title":"ship","done":true}"#).0, 403);
+    assert_eq!(text(&call(&app(), &request(Method::Get, "/six", &[me], ""))).1, "six");
+}
+
+#[test]
+fn a_service_describes_itself() {
+    let api = api::<App>();
+    assert!(api.problems().is_empty());
+    let rename = api.operations().iter().find(|operation| operation.method == "PUT").unwrap();
+    assert_eq!(rename.id(), "putTasksId");
+    assert_eq!(rename.summary, "Rename a task, and say who did");
+    assert!(!rename.public);
+    let live = api.operations().iter().find(|operation| operation.websocket).unwrap();
+    assert!(live.messages.is_some());
+    let document = json::to_string(&api.openapi("Test", "1")).unwrap();
+    for part in [
+        r##""requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
+        r##""200":{"description":"OK","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
+        r#""summary":"Whether the process answers""#,
+        r#""name":"id","in":"path""#,
+        r#""description":"What others see.""#,
+    ] {
+        assert!(document.contains(part), "{part} is not in {document}");
+    }
+    assert!(!document.contains("securitySchemes"));
+}
+
+struct Short;
+
+fn too_many(Path((a, b)): Path<(String, String)>) -> String {
+    format!("{a}{b}")
+}
+
+routes! { Short { GET "/one/{a}" public => too_many } }
+
+#[test]
+fn a_path_that_captures_too_little_is_a_problem() {
+    assert_eq!(api::<Short>().problems(), ["GET /one/{a} captures too little for its handler's Path".to_string()]);
+}
+
+/// Every route but the public one needs the key.
+struct Keyed;
+
+fn check_key(_app: &Keyed, call: &mut Call) -> Option<Response> {
+    let keys = ["secret".to_string()];
+    call.always("X-Seen", "1");
+    call.always("x-seen", "2");
+    call.always("X-Mine", "framework");
+    if !bearer_token(call.request()).is_some_and(|token| token_allowed(token, &keys)) {
+        call.lock();
+    }
+    None
+}
+
+fn own() -> crate::With<&'static str> {
+    with("ok").header("X-Mine", "handler")
+}
+
+service! { Keyed, keyed, check_key, {
+    GET "/health" public => health,
+    GET "/own" public => own,
+    GET "/report" public => report,
+    GET "/notes" => health,
+} }
+
+#[test]
+fn a_key_guards_everything_not_public() {
+    let known = [("Authorization", "Bearer secret")];
+    for (path, headers, status) in [
+        ("/health", &[][..], 200),
+        ("/notes", &[][..], 401),
+        ("//notes", &[][..], 401),
+        ("/missing", &[][..], 401),
+        ("/notes", &known[..], 200),
+        ("/missing", &known[..], 404),
+    ] {
+        let response = call(&Keyed, &request(Method::Get, path, headers, ""));
+        assert_eq!(response.status().as_u16(), status, "{path}");
+        assert_eq!(response.headers().get("x-seen"), Some("1"));
+    }
+    let own = call(&Keyed, &request(Method::Get, "/own", &[], ""));
+    assert_eq!(own.headers().get("x-mine"), Some("handler"));
+    let wire = Wire::memory("");
+    let sent = wire.writer().unwrap();
+    let asked = request(Method::Get, "/report", &[("X-Request-Id", "caller-1")], "");
+    crate::Service::answer(&Keyed, &mut Call::over(asked, wire));
+    let sent = String::from_utf8(sent.written()).unwrap();
+    for header in ["X-Seen: 1\r\n", "X-Mine: framework\r\n", "x-request-id: caller-1\r\n"] {
+        assert!(sent.contains(header), "{header} is not in {sent}");
+    }
+    assert!(json::to_string(&api::<Keyed>().openapi("Test", "1")).unwrap().contains("securitySchemes"));
+}
+
+#[test]
+fn replies_become_responses() {
+    let plain = "ok".into_response();
+    assert_eq!(plain.headers().get("content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(text(&StatusCode::NO_CONTENT.into_response()), (204, String::new()));
+    let vouched = JsonText::<Task>::trusted("{}".to_string()).into_response();
+    assert_eq!(vouched.headers().get("content-type"), Some("application/json"));
+    let reply = with("ok").header("X-Took", "3").cookie(http::SetCookie::new("a", "1")).into_response();
+    assert_eq!(reply.headers().get("x-took"), Some("3"));
+    assert!(reply.headers().get("set-cookie").unwrap().starts_with("a=1;"));
+    let refused: Result<&'static str, HttpError> = Err(HttpError::not_found("no such task"));
+    assert_eq!(text(&refused.into_response()), (404, r#"{"error":"no such task"}"#.to_string()));
+    assert_eq!(Answered.into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+// ---- Over the network ----
+
+/// A server on a free port, which stops when this is dropped.
+struct Server {
+    port: u16,
+    stopping: Stopping,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stopping.stop();
+    }
+}
+
+fn start(config: ServeConfig) -> (Server, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stopping = Stopping::new();
+    let heard = stopping.clone();
+    let serving = thread::spawn(move || serve_until(listener, app(), heard, config).unwrap());
+    (Server { port, stopping }, serving)
+}
+
+fn connect(server: &Server) -> TcpStream {
+    let stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+}
+
+fn rest(stream: &mut TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn exchange(config: ServeConfig, sent: &str) -> String {
+    let (server, _serving) = start(config);
+    let mut stream = connect(&server);
+    stream.write_all(sent.as_bytes()).unwrap();
+    rest(&mut stream)
+}
+
+fn quick(timeout: u64) -> ServeConfig {
+    let mut config = ServeConfig::new();
+    config.timeout = Duration::from_millis(timeout);
+    config
+}
+
+#[test]
+fn one_connection_answers_many_requests() {
+    let body = exchange(
+        ServeConfig::new(),
+        "GET /health HTTP/1.1\r\nHost: a\r\nX-Request-Id: caller-1\r\n\r\nHEAD /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    );
+    assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(body.contains("x-request-id: caller-1\r\n"));
+    assert!(body.contains("Connection: keep-alive\r\n"));
+    let (_, head) = body.split_once("\r\n\r\nok").unwrap();
+    assert!(head.contains("Content-Length: 2\r\n") && head.contains("Connection: close\r\n"));
+    assert!(head.ends_with("\r\n\r\n"));
+}
+
+#[test]
+fn bodies_in_parts_are_chunked_or_end_by_close() {
+    let body = exchange(ServeConfig::new(), "GET /report HTTP/1.1\r\nHost: a\r\n\r\n");
+    assert!(body.contains("Transfer-Encoding: chunked\r\n"));
+    assert!(body.ends_with("\r\n\r\nc\r\n<p>shell</p>\r\nb\r\n<p>late</p>\r\n0\r\n\r\n"));
+    let body = exchange(ServeConfig::new(), "GET /report HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n");
+    assert!(!body.contains("Transfer-Encoding") && body.contains("Connection: close\r\n"));
+    assert!(body.ends_with("\r\n\r\n<p>shell</p><p>late</p>"));
+    let body = exchange(ServeConfig::new(), "HEAD /report HTTP/1.1\r\nHost: a\r\n\r\n");
+    assert!(body.contains("Transfer-Encoding: chunked\r\n") && body.ends_with("\r\n\r\n"));
+}
+
+#[test]
+fn bad_and_slow_requests_are_refused() {
+    let mut config = quick(2000);
+    config.limits = Limits::with_caps(32, 1024);
+    let body = exchange(config, "GET /health HTTP/1.1\r\nHost: a\r\nX-Long: abcdefghijklmnopqrstuvwxyz\r\n\r\n");
+    assert!(body.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+    assert!(body.contains("\"error\"") && body.contains("x-request-id:"));
+    assert!(exchange(quick(150), "").starts_with("HTTP/1.1 408 Request Timeout\r\n"));
+
+    let (server, _serving) = start(quick(300));
+    let mut stream = connect(&server);
+    let started = Instant::now();
+    for byte in b"GET /health HTTP/1.1\r\nHost: x\r\n" {
+        if stream.write_all(&[*byte]).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    rest(&mut stream);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn extra_connections_get_503() {
+    let mut config = quick(2000);
+    config.max_connections = 1;
+    let (server, _serving) = start(config);
+    let _held = connect(&server);
+    thread::sleep(Duration::from_millis(50));
+    assert!(rest(&mut connect(&server)).starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+}
+
+#[test]
+fn stopping_waits_for_answers_and_not_for_idle_connections() {
+    let (server, serving) = start(ServeConfig::new());
+    let _idle = connect(&server);
+    let mut asking = connect(&server);
+    asking.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let stopped = Instant::now();
+    server.stopping.stop();
+    serving.join().unwrap();
+    assert!(stopped.elapsed() < Duration::from_secs(5));
+    assert!(rest(&mut asking).ends_with("done"));
+}
+
+fn client_frame(opcode: OpCode, payload: &[u8]) -> Vec<u8> {
+    let mut out = Wire::memory("");
+    write_frame(&mut out, &Frame::new(opcode, payload.to_vec()), Some([1, 2, 3, 4])).unwrap();
+    out.written()
+}
+
+fn open_socket(server: &Server) -> (TcpStream, Buffered) {
+    let mut client = connect(server);
+    let mut sent = b"GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".to_vec();
+    sent.extend_from_slice(&client_frame(OpCode::Text, b"hi"));
+    client.write_all(&sent).unwrap();
+    let mut reader = Buffered::new(Wire::new(client.try_clone().unwrap()));
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8];
+        reader.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+    (client, reader)
+}
+
+#[test]
+fn websockets_echo_push_and_close() {
+    let (server, _serving) = start(ServeConfig::new());
+    let (mut client, mut reader) = open_socket(&server);
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        texts.push(String::from_utf8(read_frame(&mut reader, 1024, false).unwrap().payload).unwrap());
+    }
+    texts.sort();
+    assert_eq!(texts, vec!["echo hi".to_string(), "pushed".to_string()]);
+    client.write_all(&client_frame(OpCode::Close, &[0x03, 0xE8])).unwrap();
+    let close = read_frame(&mut reader, 1024, false).unwrap();
+    assert_eq!((close.opcode, close.payload), (OpCode::Close, vec![0x03, 0xE8]));
+    assert!(reader.fill().unwrap().is_empty());
+}
+
+#[test]
+fn quiet_websockets_end_at_the_idle_limit() {
+    let mut config = ServeConfig::new();
+    config.websocket_idle = Duration::from_millis(200);
+    let (server, _serving) = start(config);
+    let started = Instant::now();
+    let (_client, mut reader) = open_socket(&server);
+    while read_frame(&mut reader, 1024, false).is_ok() {}
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn plain_requests_to_a_socket_get_426() {
+    assert_eq!(get("/live").0, 426);
+}
