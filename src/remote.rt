@@ -1,0 +1,124 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Calls to another JSON API.
+
+use std::time::Duration;
+
+use http::{Client, HeaderMap, Limits, Method, StatusCode};
+use json::{FromJson, ToJson, Value};
+
+use crate::error::HttpError;
+use crate::http::log;
+use crate::response::shown;
+
+/// A client for an API that takes and answers JSON, such as one made with
+/// `rattle-tiny-api`:
+///
+/// ```rust
+/// let notes = Remote::new("http://127.0.0.1:8080", &key);
+/// let note: Note = notes.get("/notes/7")?;
+/// ```
+///
+/// Its errors are ready to return from a handler. A refusal passes through
+/// with its own words. An API that cannot be reached, refuses the key, or
+/// gives an answer of the wrong shape becomes `503`, and the log says why.
+///
+/// It speaks plain HTTP, so call only this machine or a private network.
+pub struct Remote {
+    client: Client,
+    url: String,
+    key: String,
+}
+
+impl Remote {
+    /// The API at `url`, which takes the Bearer `key`. With an empty `url`,
+    /// every call fails as if the API were down.
+    pub fn new(url: &str, key: &str) -> Remote {
+        Remote::with_limits(url, key, Limits::new(), Duration::from_secs(8))
+    }
+
+    /// [`Remote::new`], with the largest answer and the longest wait.
+    pub fn with_limits(url: &str, key: &str, limits: Limits, wait: Duration) -> Remote {
+        Remote {
+            client: Client::with_config(limits, wait),
+            url: url.trim_end_matches('/').to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    /// Whether there is an API to call.
+    pub fn is_set(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    /// Read something.
+    pub fn get<T: FromJson>(&self, path: &str) -> Result<T, HttpError> {
+        self.typed(Method::Get, path, "")
+    }
+
+    /// Do something that needs no more than its path.
+    pub fn act<T: FromJson>(&self, path: &str) -> Result<T, HttpError> {
+        self.typed(Method::Post, path, "")
+    }
+
+    /// Send `body`.
+    pub fn post<T: FromJson, B: ToJson>(&self, path: &str, body: &B) -> Result<T, HttpError> {
+        self.typed(Method::Post, path, &text(body)?)
+    }
+
+    /// Put `body` in its place.
+    pub fn put<T: FromJson, B: ToJson>(&self, path: &str, body: &B) -> Result<T, HttpError> {
+        self.typed(Method::Put, path, &text(body)?)
+    }
+
+    /// Whether the API answers `GET /health`.
+    pub fn health(&self) -> Result<(), HttpError> {
+        self.exchange(Method::Get, "/health", "").map(|_| ())
+    }
+
+    fn typed<T: FromJson>(&self, method: Method, path: &str, body: &str) -> Result<T, HttpError> {
+        let answer = self.exchange(method, path, body)?;
+        let value = json::from_slice(&answer).ok().and_then(|value| json::from_value(&value).ok());
+        value.ok_or_else(|| {
+            log(&format!("api: {path}: an answer of the wrong shape"));
+            offline()
+        })
+    }
+
+    fn exchange(&self, method: Method, path: &str, body: &str) -> Result<Vec<u8>, HttpError> {
+        if !self.is_set() {
+            return Err(offline());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", format!("Bearer {}", self.key)).map_err(|_| offline())?;
+        if !body.is_empty() {
+            headers.insert("Content-Type", "application/json").map_err(|_| offline())?;
+        }
+        let answer = self.client.send(method, &format!("{}{path}", self.url), &headers, body.as_bytes());
+        let response = answer.map_err(|error| {
+            log(&format!("api: {path}: {}", shown(&error)));
+            offline()
+        })?;
+        let status = response.status();
+        if (200..300).contains(&status.as_u16()) {
+            return Ok(response.body().to_vec());
+        }
+        log(&format!("api: {path} answered {}", status.as_u16()));
+        // A refused key is this server's fault, not its caller's.
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(offline());
+        }
+        let reason = json::from_slice(response.body()).ok();
+        let reason = reason.as_ref().and_then(|value| value.get("error")).and_then(Value::as_str);
+        Err(HttpError::new(status, reason.unwrap_or("api offline")))
+    }
+}
+
+fn text<B: ToJson>(body: &B) -> Result<String, HttpError> {
+    json::to_string(&body.to_json()).map_err(|_| HttpError::internal("could not write a request"))
+}
+
+fn offline() -> HttpError {
+    HttpError::unavailable("api offline")
+}

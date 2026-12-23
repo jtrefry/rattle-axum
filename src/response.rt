@@ -3,37 +3,38 @@
 
 //! Convert handler return values into HTTP responses.
 
+use std::fmt::{Display, Write};
 use std::marker::PhantomData;
 
-use http::{Response, StatusCode};
+use http::{Response, SetCookie, StatusCode};
 use json::{Schema, ToJson, Types, Value};
 
 use crate::extract::Json;
 use crate::operation::Operation;
 
 /// A value that can become an HTTP response.
-pub trait IntoResponse {
+pub trait IntoResponse: Sized {
     /// Build the response.
     fn into_response(self) -> Response;
 
     /// Say what this answers.
-    fn describe(_operation: &mut Operation, _types: &mut Types)
-    where
-        Self: Sized,
-    {
-    }
+    fn describe(operation: &mut Operation, types: &mut Types);
 }
 
 impl IntoResponse for Response {
     fn into_response(self) -> Response {
         self
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 impl IntoResponse for StatusCode {
     fn into_response(self) -> Response {
         Response::new(self, Vec::<u8>::new())
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 impl IntoResponse for &'static str {
@@ -42,6 +43,8 @@ impl IntoResponse for &'static str {
         response.set_header("Content-Type", "text/plain; charset=utf-8");
         response
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 impl IntoResponse for String {
@@ -50,6 +53,8 @@ impl IntoResponse for String {
         response.set_header("Content-Type", "text/plain; charset=utf-8");
         response
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 /// Any response with its status replaced, such as `(StatusCode::CREATED,
@@ -126,28 +131,72 @@ impl<T: Schema> IntoResponse for JsonText<T> {
     }
 }
 
-/// A reply with something done to its response, from [`with`].
+/// A reply with headers and cookies added, from [`with`]. The route still
+/// documents what the reply is.
 pub struct With<R> {
     reply: R,
-    change: Box<dyn FnOnce(&mut Response)>,
+    headers: Vec<(String, String)>,
+    cookies: Vec<SetCookie>,
 }
 
-/// `reply`, then `change` on its response, such as to set a cookie. The route
-/// still documents what `reply` is.
-pub fn with<R: IntoResponse>(reply: R, change: impl FnOnce(&mut Response) + 'static) -> With<R> {
-    With { reply, change: Box::new(change) }
+/// `reply`, ready for headers and cookies:
+///
+/// ```rust
+/// Ok(with(Json(account)).cookie(app.sessions.start(&id)).header("X-Seen", "1"))
+/// ```
+pub fn with<R: IntoResponse>(reply: R) -> With<R> {
+    With { reply, headers: Vec::new(), cookies: Vec::new() }
+}
+
+impl<R> With<R> {
+    /// Set a header, in place of any with the same name.
+    pub fn header(mut self, name: &str, value: &str) -> With<R> {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Set a cookie too.
+    pub fn cookie(mut self, cookie: SetCookie) -> With<R> {
+        self.cookies.push(cookie);
+        self
+    }
 }
 
 impl<R: IntoResponse> IntoResponse for With<R> {
     fn into_response(self) -> Response {
         let mut response = self.reply.into_response();
-        (self.change)(&mut response);
+        for (name, value) in &self.headers {
+            response.set_header(name, value);
+        }
+        for cookie in &self.cookies {
+            response.add_cookie(cookie);
+        }
         response
     }
 
     fn describe(operation: &mut Operation, types: &mut Types) {
         R::describe(operation, types);
     }
+}
+
+/// What a handler returns once it has answered on the connection itself, as
+/// with a [`WebSocket`](crate::ws::WebSocket) or [`Parts`](crate::Parts).
+pub struct Answered;
+
+impl IntoResponse for Answered {
+    /// This is sent only if the handler did not answer after all.
+    fn into_response(self) -> Response {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "server error")
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
+}
+
+/// `value` as text. If it fails partway, this is what it wrote.
+pub fn shown<T: Display>(value: &T) -> String {
+    let mut text = String::new();
+    let _ = write!(text, "{value}");
+    text
 }
 
 /// JSON error body used at the HTTP edge.
@@ -167,75 +216,5 @@ pub fn error_response(status: StatusCode, message: &str) -> Response {
             response.set_header("Content-Type", "text/plain; charset=utf-8");
             response
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_becomes_ok_plain_text() {
-        let response = "ok".into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.body(), b"ok");
-        assert_eq!(
-            response.headers().get("content-type"),
-            Some("text/plain; charset=utf-8")
-        );
-    }
-
-    #[test]
-    fn status_becomes_empty_response() {
-        let response = StatusCode::NOT_FOUND.into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(response.body().is_empty());
-    }
-
-    #[derive(json::ToJson, json::Schema)]
-    struct Created {
-        id: u32,
-    }
-
-    #[test]
-    fn typed_json_and_status_pairs() {
-        let response = (StatusCode::CREATED, Json(Created { id: 4 })).into_response();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(response.headers().get("content-type"), Some("application/json"));
-        assert_eq!(response.body(), br#"{"id":4}"#);
-        let text = (StatusCode::from_u16(202).unwrap(), "queued").into_response();
-        assert_eq!(text.status().as_u16(), 202);
-        assert_eq!(text.body(), b"queued");
-        let value = Json(Value::Bool(true)).into_response();
-        assert_eq!(value.body(), b"true");
-    }
-
-    #[test]
-    fn a_reply_can_carry_headers() {
-        let reply = with(Json(Created { id: 4 }), |response| response.set_header("X-Extra", "1"));
-        let response = reply.into_response();
-        assert_eq!(response.body(), br#"{"id":4}"#);
-        assert_eq!(response.headers().get("x-extra"), Some("1"));
-    }
-
-    #[test]
-    fn results_pick_their_side() {
-        let ok: Result<&'static str, StatusCode> = Ok("fine");
-        assert_eq!(ok.into_response().body(), b"fine");
-        let err: Result<&'static str, StatusCode> = Err(StatusCode::CONFLICT);
-        assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
-    }
-
-    #[test]
-    fn error_response_is_json() {
-        let response = error_response(StatusCode::BAD_REQUEST, "invalid JSON");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            response.headers().get("content-type"),
-            Some("application/json")
-        );
-        let body = String::from_utf8(response.body().to_vec()).unwrap();
-        assert!(body.contains("\"error\""));
-        assert!(body.contains("invalid JSON"));
     }
 }

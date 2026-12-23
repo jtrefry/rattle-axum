@@ -1,0 +1,26 @@
+# Copyright 2026 James Trefry
+# SPDX-License-Identifier: MIT
+
+# Small apps that must not build, and `good`, which must. `check.sh` tries them.
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+[
+    rattle_library(
+        name = app,
+        const_eval = True,
+        srcs = [app + ".rt"],
+        root = app + ".rt",
+        tags = ["manual"],
+        deps = [
+            "//:axum",
+            "@rattle//library/std",
+        ],
+    )
+    for app in [
+        "good",
+        "unchecked",
+        "shadowed",
+        "crash",
+    ]
+]

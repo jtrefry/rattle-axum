@@ -1,0 +1,41 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Refused: `/notes/new` can never run.
+
+#![dialect(Rust)]
+#![never_panics]
+
+use axum::{routes, Call, Caller, FromRequest, HttpError, Operation, Path};
+use axum::http::Response;
+
+struct App;
+
+/// Whoever `X-Me` names.
+struct Me(String);
+
+impl Caller for Me {}
+
+impl<S> FromRequest<S> for Me {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Me, Response> {
+        match call.headers().get("x-me") {
+            Some(name) => Ok(Me(name.to_string())),
+            None => Err(HttpError::unauthorized("sign in").into()),
+        }
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut axum::json::Types) {}
+}
+
+fn note(Me(me): Me, Path(id): Path<String>) -> String {
+    format!("{me} {id}")
+}
+
+fn new(Me(me): Me) -> String {
+    me
+}
+
+routes! { App {
+    GET "/notes/{id}" => note,
+    GET "/notes/new" => new,
+} }

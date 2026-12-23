@@ -6,33 +6,35 @@
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use json::{FromJson, Schema, Types, Value};
 
+use crate::call::Call;
+use crate::form::FromForm;
 use crate::operation::Operation;
 use crate::query::parse_query;
-use crate::response::error_response;
+use crate::response::{error_response, shown};
 
-/// A value a handler can take as an argument, pulled from the request, its
-/// path captures, or the router state.
+/// A value a handler can take as an argument, pulled from the call or the
+/// app's state.
 ///
 /// A handler may take up to six extractors. They run in order, and the first
 /// to fail answers the request with its error response.
 pub trait FromRequest<S>: Sized {
     /// Extract `Self`, or answer with an error response.
-    fn from_request(request: &Request, params: &Params, state: &S) -> Result<Self, Response>;
+    fn from_request(call: &mut Call, state: &S) -> Result<Self, Response>;
 
-    /// Say what this takes from the request. An extractor that refuses
-    /// callers who are not signed in must set `operation.guarded`.
-    fn describe(_operation: &mut Operation, _types: &mut Types) {}
+    /// Say what this takes from the request.
+    fn describe(operation: &mut Operation, types: &mut Types);
 }
 
-/// Shared application state.
+/// The app's state.
 #[derive(Clone, Debug)]
 pub struct State<S>(pub S);
 
-/// Path captures, as a single string or a list of pairs.
+/// What the path captured: one value, or a tuple of up to three. A value that
+/// does not parse, such as `x` for a `u64`, answers `404`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Path<T>(pub T);
 
-/// Query pairs.
+/// The query, as a type with [`FromForm`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query<T>(pub T);
 
@@ -40,40 +42,89 @@ pub struct Query<T>(pub T);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Json<T>(pub T);
 
-/// Values captured from the path pattern.
-pub type Params = Vec<(String, String)>;
-
 impl<S: Clone> FromRequest<S> for State<S> {
-    fn from_request(_request: &Request, _params: &Params, state: &S) -> Result<State<S>, Response> {
+    fn from_request(_call: &mut Call, state: &S) -> Result<State<S>, Response> {
         Ok(State(state.clone()))
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
-/// The first path capture. A route without a capture answers `400`.
-impl<S> FromRequest<S> for Path<String> {
-    fn from_request(_request: &Request, params: &Params, _state: &S) -> Result<Path<String>, Response> {
-        match params.first() {
-            Some((_, value)) => Ok(Path(value.clone())),
-            None => Err(error_response(StatusCode::BAD_REQUEST, "missing path parameter")),
+/// A type that [`Path`] can hold.
+pub trait FromCaptures: Sized {
+    /// How many captures it takes.
+    fn count() -> usize;
+
+    /// Read it from the captures, in order.
+    fn from_captures(captures: &[String]) -> Option<Self>;
+}
+
+impl FromCaptures for String {
+    fn count() -> usize {
+        1
+    }
+
+    fn from_captures(captures: &[String]) -> Option<String> {
+        captures.first().cloned()
+    }
+}
+
+macro_rules! integer_captures {
+    ($($integer:ty)*) => {$(
+        impl FromCaptures for $integer {
+            fn count() -> usize {
+                1
+            }
+
+            fn from_captures(captures: &[String]) -> Option<$integer> {
+                captures.first()?.parse::<$integer>().ok()
+            }
         }
+    )*};
+}
+
+integer_captures!(i64 i32 u64 u32 u16 u8 usize);
+
+impl<A: FromCaptures, B: FromCaptures> FromCaptures for (A, B) {
+    fn count() -> usize {
+        2
+    }
+
+    fn from_captures(captures: &[String]) -> Option<(A, B)> {
+        Some((A::from_captures(captures)?, B::from_captures(captures.get(1..)?)?))
     }
 }
 
-/// Every path capture as `(name, value)` pairs, in pattern order.
-impl<S> FromRequest<S> for Path<Params> {
-    fn from_request(_request: &Request, params: &Params, _state: &S) -> Result<Path<Params>, Response> {
-        Ok(Path(params.clone()))
+impl<A: FromCaptures, B: FromCaptures, C: FromCaptures> FromCaptures for (A, B, C) {
+    fn count() -> usize {
+        3
+    }
+
+    fn from_captures(captures: &[String]) -> Option<(A, B, C)> {
+        let a = A::from_captures(captures)?;
+        Some((a, B::from_captures(captures.get(1..)?)?, C::from_captures(captures.get(2..)?)?))
     }
 }
 
-impl<S> FromRequest<S> for Query<Vec<(String, String)>> {
-    fn from_request(
-        request: &Request,
-        _params: &Params,
-        _state: &S,
-    ) -> Result<Query<Vec<(String, String)>>, Response> {
-        Ok(Query(parse_query(request.uri().query())))
+impl<S, T: FromCaptures> FromRequest<S> for Path<T> {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Path<T>, Response> {
+        T::from_captures(call.captures()).map(Path).ok_or_else(|| error_response(StatusCode::NOT_FOUND, "not found"))
     }
+
+    fn describe(operation: &mut Operation, _types: &mut Types) {
+        operation.takes = T::count();
+    }
+}
+
+/// A field that is missing, repeated, or does not parse answers `422`.
+impl<S, T: FromForm> FromRequest<S> for Query<T> {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Query<T>, Response> {
+        T::from_form(&parse_query(call.request().uri().query()))
+            .map(Query)
+            .map_err(|why| error_response(StatusCode::UNPROCESSABLE_ENTITY, &why))
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 /// A typed JSON body.
@@ -84,17 +135,17 @@ impl<S> FromRequest<S> for Query<Vec<(String, String)>> {
 /// gets `400`. JSON that does not fit `T` gets `422`, with the failing path
 /// in the error, such as `$.tags[1]: expected a string`.
 impl<S, T: FromJson + Schema> FromRequest<S> for Json<T> {
-    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Json<T>, Response> {
-        if !is_json_content_type(request.headers().get("content-type")) {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Json<T>, Response> {
+        if !is_json_content_type(call.headers().get("content-type")) {
             return Err(error_response(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "expected Content-Type: application/json",
             ));
         }
-        let Json(value) = json_from_request(request)?;
+        let Json(value) = json_from_request(call.request())?;
         match json::from_value(&value) {
             Ok(typed) => Ok(Json(typed)),
-            Err(error) => Err(error_response(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string())),
+            Err(error) => Err(error_response(StatusCode::UNPROCESSABLE_ENTITY, &shown(&error))),
         }
     }
 
@@ -104,21 +155,27 @@ impl<S, T: FromJson + Schema> FromRequest<S> for Json<T> {
 }
 
 impl<S> FromRequest<S> for HeaderMap {
-    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<HeaderMap, Response> {
-        Ok(request.headers().clone())
+    fn from_request(call: &mut Call, _state: &S) -> Result<HeaderMap, Response> {
+        Ok(call.headers().clone())
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 impl<S> FromRequest<S> for Method {
-    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Method, Response> {
-        Ok(request.method().clone())
+    fn from_request(call: &mut Call, _state: &S) -> Result<Method, Response> {
+        Ok(call.request().method().clone())
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 impl<S> FromRequest<S> for Uri {
-    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Uri, Response> {
-        Ok(request.uri().clone())
+    fn from_request(call: &mut Call, _state: &S) -> Result<Uri, Response> {
+        Ok(call.request().uri().clone())
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 /// `application/json`, with or without parameters such as a charset.
@@ -135,115 +192,5 @@ pub fn json_from_request(request: &Request) -> Result<Json<Value>, Response> {
     match json::from_slice(request.body()) {
         Ok(value) => Ok(Json(value)),
         Err(_) => Err(error_response(StatusCode::BAD_REQUEST, "invalid JSON")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use http::{HeaderMap, Method, Uri, Version};
-
-    #[test]
-    fn json_extractor_reads_an_object() {
-        let request = Request::new(
-            Method::Post,
-            Uri::parse("/echo").unwrap(),
-            Version::Http11,
-            HeaderMap::new(),
-            br#"{"msg":"hi"}"#.to_vec(),
-        );
-        let Json(value) = json_from_request(&request).unwrap();
-        assert_eq!(value.get("msg").and_then(Value::as_str), Some("hi"));
-    }
-
-    fn post(content_type: Option<&str>, body: &[u8]) -> Request {
-        let mut headers = HeaderMap::new();
-        if let Some(value) = content_type {
-            headers.append("Content-Type", value).unwrap();
-        }
-        Request::new(
-            Method::Post,
-            Uri::parse("/tasks/7?full=1").unwrap(),
-            Version::Http11,
-            headers,
-            body.to_vec(),
-        )
-    }
-
-    #[derive(Debug, PartialEq, json::FromJson, json::Schema)]
-    struct Task {
-        title: String,
-        done: bool,
-    }
-
-    fn typed(request: &Request) -> Result<Json<Task>, Response> {
-        <Json<Task> as FromRequest<()>>::from_request(request, &Vec::new(), &())
-    }
-
-    fn message(response: &Response) -> String {
-        String::from_utf8(response.body().to_vec()).unwrap()
-    }
-
-    #[test]
-    fn typed_json_decodes_the_body() {
-        let request = post(Some("application/json; charset=utf-8"), br#"{"title":"a","done":true}"#);
-        let Json(task) = typed(&request).unwrap();
-        assert_eq!(task, Task { title: "a".to_string(), done: true });
-    }
-
-    #[test]
-    fn typed_json_needs_the_json_content_type() {
-        for content_type in [None, Some("text/plain"), Some("application/x-www-form-urlencoded")] {
-            let response = typed(&post(content_type, br#"{"title":"a","done":true}"#)).unwrap_err();
-            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        }
-    }
-
-    #[test]
-    fn typed_json_maps_parse_and_shape_errors() {
-        let bad = typed(&post(Some("application/json"), b"{")).unwrap_err();
-        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-        assert!(message(&bad).contains("invalid JSON"));
-        let shape = typed(&post(Some("application/json"), br#"{"title":1,"done":true}"#)).unwrap_err();
-        assert_eq!(shape.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(message(&shape).contains("$.title: expected a string"));
-    }
-
-    #[test]
-    fn parts_extractors_read_the_request() {
-        let request = post(Some("application/json"), b"");
-        let params = vec![("id".to_string(), "7".to_string())];
-        let Path(id) = <Path<String> as FromRequest<()>>::from_request(&request, &params, &()).unwrap();
-        assert_eq!(id, "7");
-        let Path(all) = <Path<Params> as FromRequest<()>>::from_request(&request, &params, &()).unwrap();
-        assert_eq!(all, params);
-        let missing = <Path<String> as FromRequest<()>>::from_request(&request, &Vec::new(), &());
-        assert_eq!(missing.unwrap_err().status(), StatusCode::BAD_REQUEST);
-        let Query(query) =
-            <Query<Vec<(String, String)>> as FromRequest<()>>::from_request(&request, &params, &()).unwrap();
-        assert_eq!(query, vec![("full".to_string(), "1".to_string())]);
-        let State(state) = <State<u8> as FromRequest<u8>>::from_request(&request, &params, &3).unwrap();
-        assert_eq!(state, 3);
-        let headers = <HeaderMap as FromRequest<()>>::from_request(&request, &params, &()).unwrap();
-        assert_eq!(headers.get("content-type"), Some("application/json"));
-        let method = <Method as FromRequest<()>>::from_request(&request, &params, &()).unwrap();
-        assert_eq!(method, Method::Post);
-        let uri = <Uri as FromRequest<()>>::from_request(&request, &params, &()).unwrap();
-        assert_eq!(uri.path(), "/tasks/7");
-    }
-
-    #[test]
-    fn json_extractor_rejects_bad_json() {
-        let request = Request::new(
-            Method::Post,
-            Uri::parse("/echo").unwrap(),
-            Version::Http11,
-            HeaderMap::new(),
-            b"{".to_vec(),
-        );
-        let response = json_from_request(&request).unwrap_err();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = String::from_utf8(response.body().to_vec()).unwrap();
-        assert!(body.contains("invalid JSON"));
     }
 }

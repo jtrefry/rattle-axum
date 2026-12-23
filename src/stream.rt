@@ -1,0 +1,90 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! Bodies sent in parts, so the caller sees the first before the last is
+//! ready.
+
+use http::{ChunkWriter, Framing, Method, Response, StatusCode, Version, Wire};
+use json::Types;
+
+use crate::call::{Call, Line};
+use crate::error::HttpError;
+use crate::extract::FromRequest;
+use crate::operation::Operation;
+use crate::response::{error_response, Answered};
+
+/// Extractor for a handler that sends its body in parts:
+///
+/// ```rust
+/// fn report(State(app): State<App>, stream: Stream) -> Result<Answered, HttpError> {
+///     let mut parts = stream.start(Response::new(StatusCode::OK, Vec::new()))?;
+///     for row in app.rows() {
+///         parts.send(row.as_bytes())?;
+///     }
+///     parts.finish()
+/// }
+/// ```
+///
+/// If the handler stops early, the connection closes with the body
+/// unfinished, so the caller cannot mistake it for a whole one.
+pub struct Stream {
+    line: Line,
+    framing: Framing,
+    is_head: bool,
+}
+
+impl<S> FromRequest<S> for Stream {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Stream, Response> {
+        let is_head = *call.request().method() == Method::Head;
+        // HTTP/1.0 cannot read chunks, so its body ends when we close.
+        let framing = match call.request().version() {
+            Version::Http10 => Framing::UntilClose,
+            Version::Http11 => Framing::Chunked,
+        };
+        match call.take_line() {
+            Some(line) => Ok(Stream { line, framing, is_head }),
+            None => Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "server error")),
+        }
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
+}
+
+impl Stream {
+    /// Send the status and headers of `head`, and get ready for the body.
+    pub fn start(self, mut head: Response) -> Result<Parts, HttpError> {
+        head.set_header("Connection", "close");
+        let writer = self.line.answer(&mut head).map_err(|_| gone())?;
+        let writer = ChunkWriter::start(writer, &head, self.framing).map_err(|_| gone())?;
+        Ok(Parts { writer: if self.is_head { None } else { Some(writer) } })
+    }
+}
+
+/// A body on its way out.
+pub struct Parts {
+    /// `None` when only the headers were asked for.
+    writer: Option<ChunkWriter>,
+}
+
+impl Parts {
+    /// Send one part now. It fails once the caller has gone.
+    pub fn send(&mut self, part: &[u8]) -> Result<(), HttpError> {
+        match &mut self.writer {
+            Some(writer) => writer.send(part).map_err(|_| gone()),
+            None => Ok(()),
+        }
+    }
+
+    /// End the body.
+    pub fn finish(self) -> Result<Answered, HttpError> {
+        if let Some(writer) = self.writer {
+            writer.finish().map_err(|_| gone())?;
+        }
+        Ok(Answered)
+    }
+}
+
+/// Nobody sees this one: the connection has closed.
+fn gone() -> HttpError {
+    HttpError::unavailable("the caller has gone")
+}

@@ -3,9 +3,12 @@
 
 //! URL-encoded form bodies and cookies.
 
-use http::{parse_cookies, Request, Response, StatusCode};
+use http::{parse_cookies, HeaderMap, Response, StatusCode};
+use json::Types;
 
-use crate::extract::{FromRequest, Params};
+use crate::call::Call;
+use crate::extract::FromRequest;
+use crate::operation::Operation;
 use crate::query::parse_query;
 use crate::response::error_response;
 
@@ -107,15 +110,15 @@ macro_rules! FromForm {
 }
 
 impl<S, T: FromForm> FromRequest<S> for Form<T> {
-    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Form<T>, Response> {
-        let media = request.headers().get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_string();
+    fn from_request(call: &mut Call, _state: &S) -> Result<Form<T>, Response> {
+        let media = call.headers().get("content-type").unwrap_or("").split(';').next().unwrap_or("").trim().to_string();
         if !media.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
             return Err(error_response(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "expected Content-Type: application/x-www-form-urlencoded",
             ));
         }
-        let Ok(text) = std::str::from_utf8(request.body()) else {
+        let Ok(text) = std::str::from_utf8(call.request().body()) else {
             return Err(error_response(StatusCode::BAD_REQUEST, "form is not UTF-8"));
         };
         let pairs = parse_query(Some(text));
@@ -123,6 +126,8 @@ impl<S, T: FromForm> FromRequest<S> for Form<T> {
             .map(Form)
             .map_err(|why| error_response(StatusCode::UNPROCESSABLE_ENTITY, &why))
     }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 /// The request's cookies.
@@ -136,23 +141,32 @@ impl Cookies {
     }
 }
 
-impl<S> FromRequest<S> for Cookies {
-    fn from_request(request: &Request, _params: &Params, _state: &S) -> Result<Cookies, Response> {
+impl Cookies {
+    /// The cookies in `headers`.
+    pub fn of(headers: &HeaderMap) -> Cookies {
         let mut all = Vec::new();
-        for (name, value) in request.headers().iter() {
+        for (name, value) in headers.iter() {
             if name.eq_ignore_ascii_case("cookie") {
                 all.extend(parse_cookies(value));
             }
         }
-        Ok(Cookies(all))
+        Cookies(all)
     }
+}
+
+impl<S> FromRequest<S> for Cookies {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Cookies, Response> {
+        Ok(Cookies::of(call.headers()))
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut Types) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::FromForm;
-    use http::{HeaderMap, Method, Uri, Version};
+    use http::{HeaderMap, Method, Request, Uri, Version};
 
     #[derive(Debug, PartialEq, FromForm)]
     struct Signup {
@@ -171,7 +185,7 @@ mod tests {
     }
 
     fn signup(request: &Request) -> Result<Signup, Response> {
-        <Form<Signup> as FromRequest<()>>::from_request(request, &Vec::new(), &()).map(|Form(value)| value)
+        <Form<Signup> as FromRequest<()>>::from_request(&mut Call::new(request.clone()), &()).map(|Form(value)| value)
     }
 
     fn message(response: &Response) -> String {
@@ -217,7 +231,7 @@ mod tests {
     fn cookies_extractor_reads_every_cookie_header() {
         let mut request = post("text/plain", "");
         request.headers_mut().append("cookie", "late=1").unwrap();
-        let cookies = <Cookies as FromRequest<()>>::from_request(&request, &Vec::new(), &()).unwrap();
+        let cookies = <Cookies as FromRequest<()>>::from_request(&mut Call::new(request.clone()), &()).unwrap();
         assert_eq!(cookies.get("sid"), Some("abc"));
         assert_eq!(cookies.get("late"), Some("1"));
         assert_eq!(cookies.get("missing"), None);

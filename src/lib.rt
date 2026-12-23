@@ -1,17 +1,20 @@
 // Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
-//! Axum-shaped router, handlers, extractors, responses, and `serve`.
+//! Routes, extractors, responses, and a server, after Rust's axum.
 //!
-//! Build a [`Router`] with [`Router::from_state`], add routes with
-//! [`Router::get`], and start the server with [`run`]. A handler is a plain
-//! function of extractors that returns `Result<Json<T>, HttpError>`. Its types
-//! are the route's documentation: see [`Router::openapi`]. Take a
-//! [`ws::WebSocketUpgrade`] in a handler to open a WebSocket.
+//! Write handlers as ordinary functions, list them in [`routes!`], and start
+//! the server with [`run`]. The list is also the documentation: see [`api`].
+//!
+//! The whole library is proved not to panic. An app with `#![never_panics]`
+//! is too, handlers included, since [`routes!`] calls each one directly.
 
 #![dialect(Rust)]
+#![never_panics]
 
+mod api;
 mod bearer;
+mod call;
 mod error;
 mod extract;
 mod form;
@@ -21,23 +24,39 @@ mod operation;
 mod origin;
 mod path;
 mod query;
+mod random;
+mod refuse;
+mod remote;
 mod request_id;
 mod response;
-mod router;
 mod run;
 mod serve;
+mod service;
+mod stream;
 pub mod ws;
 
-pub use bearer::{bearer_token, path_protected, token_allowed};
+pub use api::Api;
+pub use bearer::{bearer_token, token_allowed};
+pub use call::Call;
 pub use error::HttpError;
-pub use extract::{FromRequest, Json, Params, Path, Query, State};
+pub use extract::{FromCaptures, FromRequest, Json, Path, Query, State};
 pub use form::{form_field, Cookies, Form, FromField, FromForm};
-pub use handler::{Extracting, Handler, IntoHandler, IsHandler, SharedHandler};
+pub use handler::{found, Caller, Found, Handler, Ready, StartsWithCaller};
 pub use http;
+pub use http::{log, pause, print, spawn, unix_time, Moment, Mutex, MutexGuard, Watched};
 pub use json;
+pub use json::Dict;
 pub use operation::Operation;
+pub use origin::{refuse_cross_site, same_origin};
+pub use random::random_bytes;
+pub use refuse::an_earlier_route_takes_its_requests;
+pub use remote::Remote;
 pub use request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
-pub use response::{error_response, with, IntoResponse, JsonText, With};
-pub use router::Router;
-pub use run::{run, run_until, Stop};
-pub use serve::{serve, serve_until, serve_until_with, serve_with, ServeConfig};
+pub use response::{error_response, shown, with, Answered, IntoResponse, JsonText, With};
+pub use run::{argument, exit, run, run_until, Stop};
+pub use serve::{converse, serve_until, Connection, ServeConfig, Stopping};
+pub use service::{api, call, Routes, Service};
+pub use stream::{Parts, Stream};
+
+#[cfg(test)]
+mod tests;

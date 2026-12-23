@@ -1,0 +1,179 @@
+// Copyright 2026 James Trefry
+// SPDX-License-Identifier: MIT
+
+//! One request on its way through a service.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::{Buffered, HeaderMap, Method, Moment, Request, Response, StatusCode, Wire};
+
+use crate::path;
+use crate::request_id::REQUEST_ID_HEADER;
+use crate::response::error_response;
+use crate::serve::{log_answer, Counted};
+
+/// A request, the values its path captured, and its connection.
+pub struct Call {
+    request: Request,
+    id: String,
+    captures: Vec<String>,
+    /// No route but a public one may answer.
+    locked: bool,
+    /// Headers for every response that lacks them.
+    always: Vec<(&'static str, &'static str)>,
+    line: Option<Line>,
+}
+
+/// The connection a request came on, for an extractor that answers by itself.
+pub(crate) struct Line {
+    pub reader: Buffered,
+    /// Set once something has been written on it.
+    pub used: Arc<AtomicBool>,
+    /// Longest wait for the next frame of a WebSocket.
+    pub idle: Duration,
+    /// The start of the request's line in the log.
+    pub about: String,
+    pub started: Moment,
+    /// Counts the request while it is being answered.
+    pub answering: Option<Counted>,
+    /// What [`Call::always`] asked for.
+    pub always: Vec<(&'static str, &'static str)>,
+    pub id: String,
+}
+
+impl Line {
+    /// Get ready to send `head`: log it, and give back where to write it.
+    pub fn answer(&self, head: &mut Response) -> io::Result<Wire> {
+        let writer = self.reader.source().writer()?;
+        add_missing(head, &self.always);
+        if !self.id.is_empty() {
+            head.set_header(REQUEST_ID_HEADER, &self.id);
+        }
+        self.used.store(true, Ordering::SeqCst);
+        log_answer(&self.about, head, self.started);
+        Ok(writer)
+    }
+}
+
+impl Call {
+    /// A call for `request`, such as in a test.
+    pub fn new(request: Request) -> Call {
+        Call::over(request, Wire::memory(""))
+    }
+
+    /// A call for `request`, which came on `wire`, such as
+    /// [`Wire::memory`](http::Wire::memory) in a test.
+    pub fn over(request: Request, wire: Wire) -> Call {
+        let line = Line {
+            reader: Buffered::new(wire),
+            used: Arc::new(AtomicBool::new(false)),
+            idle: Duration::from_secs(1),
+            about: String::from("test"),
+            started: Moment::now(),
+            answering: None,
+            always: Vec::new(),
+            id: String::new(),
+        };
+        Call::on(request, line)
+    }
+
+    pub(crate) fn on(request: Request, line: Line) -> Call {
+        let id = request.headers().get(REQUEST_ID_HEADER).unwrap_or("").to_string();
+        Call { request, id, captures: Vec::new(), locked: false, always: Vec::new(), line: Some(line) }
+    }
+
+    /// The request.
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// Its headers.
+    pub fn headers(&self) -> &HeaderMap {
+        self.request.headers()
+    }
+
+    /// What its path captured, in order.
+    pub fn captures(&self) -> &[String] {
+        &self.captures
+    }
+
+    /// Let only public routes answer. The rest say `401`.
+    pub fn lock(&mut self) {
+        self.locked = true;
+    }
+
+    /// Give the response this header, unless it has its own `name` by then.
+    /// The first value asked for wins. It reaches bodies sent in parts too.
+    pub fn always(&mut self, name: &'static str, value: &'static str) {
+        if !self.always.iter().any(|(other, _)| other.eq_ignore_ascii_case(name)) {
+            self.always.push((name, value));
+        }
+    }
+
+    /// Add what [`Call::always`] asked for, for [`routes!`](crate::routes).
+    pub fn finish(&self, mut response: Response) -> Response {
+        add_missing(&mut response, &self.always);
+        response
+    }
+
+    /// The connection, for an extractor that answers by itself.
+    pub(crate) fn take_line(&mut self) -> Option<Line> {
+        let mut line = self.line.take()?;
+        line.always = self.always.clone();
+        line.id = self.id.clone();
+        Some(line)
+    }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    /// Whether the path fits `pattern`, for [`routes!`](crate::routes).
+    pub fn fits(&self, pattern: &str) -> bool {
+        path::fits(pattern, self.request.uri().path())
+    }
+
+    /// Whether this asks for `method`, for [`routes!`](crate::routes). A
+    /// `HEAD` runs the `GET` handler, and `serve` leaves out the body.
+    pub fn asks(&self, method: &str) -> bool {
+        match self.request.method() {
+            Method::Head => method == "GET",
+            other => other.as_str() == method,
+        }
+    }
+
+    pub(crate) fn capture(&mut self, pattern: &str) {
+        self.captures = path::captures(pattern, self.request.uri().path());
+    }
+
+    /// The answer when no route fits, for [`routes!`](crate::routes).
+    pub fn missing(&self, path_fits: bool) -> Response {
+        if self.locked {
+            return unauthorized();
+        }
+        if path_fits {
+            return error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        error_response(StatusCode::NOT_FOUND, "not found")
+    }
+
+    /// The request's id, as in the log.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+fn add_missing(response: &mut Response, headers: &[(&'static str, &'static str)]) {
+    for (name, value) in headers {
+        if response.headers().get(name).is_none() {
+            response.set_header(name, value);
+        }
+    }
+}
+
+pub(crate) fn unauthorized() -> Response {
+    error_response(StatusCode::UNAUTHORIZED, "unauthorized")
+}

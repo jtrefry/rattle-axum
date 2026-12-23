@@ -5,6 +5,19 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "axum",
+    # `routes!` checks its table in the compiler.
+    const_eval = True,
+    # A test that fails has to panic. The library itself may not.
+    unproved_tests = [
+        "tests",
+        "bearer-tests",
+        "form-tests",
+        "origin-tests",
+        "path-tests",
+        "query-tests",
+        "request_id-tests",
+        "ws-tests",
+    ],
     deps = [
         "@rattle//library/std",
         "@rattle_http//:http",
@@ -15,12 +28,16 @@ rattle_library(
 
 rattle_test(
     name = "axum_test",
+    const_eval = True,
     size = "small",
     crate = ":axum",
+    # Only the test modules above go unproved. `:axum` is proved in full.
+    proved = False,
 )
 
 rattle_library(
     name = "axum_unproved",
+    const_eval = True,
     proved = False,
     deps = [
         "@rattle//library/std",
