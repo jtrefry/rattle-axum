@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, WebSockets, and a server. Mistakes do not compile. The picture is of Emberheart, a dark rattlesnake by a campfire.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, WebSockets, and a server. Unguarded routes do not compile. The picture is of Emberheart, a dark rattlesnake by a campfire.">
 </p>
 
 <h1 align="center">rattle-axum</h1>
