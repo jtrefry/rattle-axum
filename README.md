@@ -175,6 +175,7 @@ git clone https://github.com/anthropics/rattle.git
 git clone https://github.com/jtrefry/rattle-http.git
 git clone https://github.com/jtrefry/rattle-json.git
 git clone https://github.com/jtrefry/rattle-crypto.git
+git clone https://github.com/jtrefry/rattle-gzip.git
 git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
