@@ -15,6 +15,9 @@ jobs:
       - name: Check out rattle-axum
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Check that the pinned libraries fit together
+        uses: jtrefry/rattle-tiny-api/.github/actions/pins@c1416d956cc1ffb1afb3a136e63faad0d237ff8e
+
       - name: Check out Rattle
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -22,27 +25,27 @@ jobs:
           ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           path: rattle-src
 
-      # Libraries are pinned to commits on their main branches. Bump a ref
-      # in the same PR that needs a newer library.
+      # Libraries are pinned to commits on their main branches. Move them all
+      # together with ../rattle-tiny-api/scripts/pins.py update.
       - name: Check out rattle-http
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-http
-          ref: 8e536ffa8cce89205ba200cca49e126529b7955d
+          ref: 547d5d767cca4781b991ca6715c6389a43c1bd29
           path: rattle-http
 
       - name: Check out rattle-json
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-json
-          ref: 9aeb92c1d5c6bcabf8bd5685029a38461bbae703
+          ref: 21f296fa41e25d9f767b33ddff07570b79b315dd
           path: rattle-json
 
       - name: Check out rattle-crypto
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-crypto
-          ref: 3dfb6024cc0dac2faa2c7df1519238f17edc3f1d
+          ref: 8d83fb919db4ac107de4a68802b2699d77033d7f
           path: rattle-crypto
 
       - name: Install Bazelisk
