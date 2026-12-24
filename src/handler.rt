@@ -147,7 +147,7 @@ impl<'a, H, T> Ready<'a, H, T> {
         operation.summary = lines.join(" ").trim().to_string();
         operation.public = self.public;
         self.handler.describe(&mut operation, &mut api.types);
-        if operation.takes > capture_count(path) {
+        if operation.captures.len() > capture_count(path) {
             api.problems.push(format!("{method} {path} captures too little for its handler's Path"));
         }
         api.operations.push(operation);

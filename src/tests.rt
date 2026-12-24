@@ -14,7 +14,7 @@ use http::{Buffered, HeaderMap, Limits, Method, Request, Response, StatusCode, U
 
 use crate::ws::{Message, WebSocketUpgrade};
 use crate::{
-    api, bearer_token, call, routes, serve_until, service, token_allowed, with, Answered, Call, Caller, FromForm,
+    api, bearer_token, call, routes, serve_until, service, token_allowed, with, Answered, Call, Caller, Form, FromForm,
     FromRequest, HttpError, IntoResponse, Json, JsonText, Operation, Path, Query, ServeConfig, State, Stopping, Stream,
 };
 
@@ -52,8 +52,23 @@ struct Task {
 
 #[derive(FromForm)]
 struct Search {
+    /// Words to look for.
     q: String,
     page: Option<u32>,
+}
+
+#[derive(FromForm)]
+struct Filter {
+    r#type: Vec<String>,
+    done: bool,
+}
+
+fn filter(Path(list): Path<u32>, Query(filter): Query<Filter>) -> String {
+    format!("{list} {} {}", filter.r#type.join("+"), filter.done)
+}
+
+fn subscribe(Form(search): Form<Search>) -> String {
+    search.q
 }
 
 fn health() -> &'static str {
@@ -119,6 +134,8 @@ routes! { App {
     GET "/hello/{name}" public => hello,
     GET "/sum/{a}/{b}" public => sum,
     GET "/search" public => search,
+    GET "/lists/{list}" public => filter,
+    POST "/subscribe" public => subscribe,
     /// Rename a task,
     /// and say who did
     PUT "/tasks/{id}" => rename,
@@ -161,6 +178,8 @@ fn routes_find_their_handlers() {
     assert_eq!(get("/sum/2/x").0, 404);
     assert_eq!(get("/search?q=a+b%21"), (200, "a b! 1".to_string()));
     assert_eq!(get("/search?page=2").0, 422);
+    assert_eq!(get("/lists/3?type=a&type=b&done=true"), (200, "3 a+b true".to_string()));
+    assert_eq!(get("/lists/3?done=false"), (200, "3  false".to_string()));
     assert_eq!(get("/missing"), (404, r#"{"error":"not found"}"#.to_string()));
     let posted = call(&app(), &request(Method::Post, "/health", &[], ""));
     assert_eq!(text(&posted), (405, r#"{"error":"method not allowed"}"#.to_string()));
@@ -201,7 +220,13 @@ fn a_service_describes_itself() {
         r##""requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
         r##""200":{"description":"OK","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
         r#""summary":"Whether the process answers""#,
-        r#""name":"id","in":"path""#,
+        r#""name":"id","in":"path","required":true,"schema":{"type":"string"}"#,
+        r#""name":"list","in":"path","required":true,"schema":{"type":"integer"}"#,
+        r#""name":"q","in":"query","required":true,"schema":{"type":"string"},"description":"Words to look for.""#,
+        r#""name":"page","in":"query","required":false,"schema":{"type":"integer"}"#,
+        r#""name":"type","in":"query","required":false,"schema":{"type":"array","items":{"type":"string"}}"#,
+        r#""name":"done","in":"query","required":false,"schema":{"type":"boolean"}"#,
+        r#"{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"q":{"type":"string","description":"Words to look for."},"page":{"type":"integer"}},"required":["q"]}}}"#,
         r#""description":"What others see.""#,
     ] {
         assert!(document.contains(part), "{part} is not in {document}");

@@ -4,11 +4,11 @@
 //! URL-encoded form bodies and cookies.
 
 use http::{parse_cookies, HeaderMap, Response, StatusCode};
-use json::Types;
+use json::{Schema, Types, Value};
 
 use crate::call::Call;
 use crate::extract::FromRequest;
-use crate::operation::Operation;
+use crate::operation::{Operation, Parameter};
 use crate::query::parse_query;
 use crate::response::error_response;
 
@@ -25,12 +25,29 @@ pub struct Form<T>(pub T);
 pub trait FromField: Sized {
     /// Read the field from its values, in order.
     fn from_field(values: &[&str]) -> Result<Self, &'static str>;
+
+    /// The schema of one value.
+    fn schema(types: &mut Types) -> Value;
+
+    /// Whether leaving it out is an error.
+    fn required() -> bool {
+        true
+    }
 }
 
 /// A type read from form fields. Derive it with `#[derive(FromForm)]`.
 pub trait FromForm: Sized {
     /// Read from (name, value) pairs. Errors name the field.
     fn from_form(pairs: &[(String, String)]) -> Result<Self, String>;
+
+    /// Its fields, for the documents and clients made from the routes.
+    fn parameters(types: &mut Types) -> Vec<Parameter>;
+}
+
+/// Describe field `name`, for the derive.
+pub fn form_parameter<T: FromField>(types: &mut Types, name: &'static str, docs: &[&str]) -> Parameter {
+    let lines: Vec<&str> = docs.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
+    Parameter { name, summary: lines.join(" "), required: T::required(), schema: T::schema(types) }
 }
 
 /// Values of field `name`, for the derive.
@@ -51,6 +68,10 @@ impl FromField for String {
     fn from_field(values: &[&str]) -> Result<String, &'static str> {
         one(values)?.map(str::to_string).ok_or("missing field")
     }
+
+    fn schema(types: &mut Types) -> Value {
+        <String as Schema>::schema(types)
+    }
 }
 
 impl<T: FromField> FromField for Option<T> {
@@ -61,12 +82,29 @@ impl<T: FromField> FromField for Option<T> {
             Some(_) => T::from_field(values).map(Some),
         }
     }
+
+    fn schema(types: &mut Types) -> Value {
+        T::schema(types)
+    }
+
+    fn required() -> bool {
+        false
+    }
 }
 
 impl FromField for bool {
-    /// A checkbox: present means checked.
+    /// A checkbox: present means checked. `false`, as a program writes it in
+    /// a query, is not.
     fn from_field(values: &[&str]) -> Result<bool, &'static str> {
-        Ok(one(values)?.is_some())
+        Ok(one(values)?.is_some_and(|value| value != "false"))
+    }
+
+    fn schema(types: &mut Types) -> Value {
+        <bool as Schema>::schema(types)
+    }
+
+    fn required() -> bool {
+        false
     }
 }
 
@@ -74,6 +112,14 @@ impl FromField for Vec<String> {
     /// Every value, as a multiple select sends them.
     fn from_field(values: &[&str]) -> Result<Vec<String>, &'static str> {
         Ok(values.iter().map(|value| value.to_string()).collect())
+    }
+
+    fn schema(types: &mut Types) -> Value {
+        <Vec<String> as Schema>::schema(types)
+    }
+
+    fn required() -> bool {
+        false
     }
 }
 
@@ -83,6 +129,10 @@ macro_rules! integer_field {
             fn from_field(values: &[&str]) -> Result<$integer, &'static str> {
                 let text = one(values)?.ok_or("missing field")?;
                 text.trim().parse::<$integer>().map_err(|_| "expected an integer")
+            }
+
+            fn schema(types: &mut Types) -> Value {
+                <$integer as Schema>::schema(types)
             }
         }
     )*};
@@ -96,14 +146,24 @@ macro_rules! FromForm {
     derive() (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident {
-            $($(#[$field_meta:meta])* $field_vis:vis $field:ident : $ty:ty),* $(,)?
+            $($(#[$($field_meta:tt)*])* $field_vis:vis $field:ident : $ty:ty),* $(,)?
         }
     ) => {
         impl $crate::FromForm for $name {
             fn from_form(pairs: &[(String, String)]) -> Result<$name, String> {
                 Ok($name {
-                    $($field: $crate::form_field(pairs, stringify!($field))?,)*
+                    $($field: $crate::form_field(pairs, $crate::json::json_name(stringify!($field)))?,)*
                 })
+            }
+
+            fn parameters(types: &mut $crate::json::Types) -> Vec<$crate::Parameter> {
+                vec![
+                    $($crate::form_parameter::<$ty>(
+                        types,
+                        $crate::json::json_name(stringify!($field)),
+                        &[$($crate::json::doc_line!($($field_meta)*)),*],
+                    ),)*
+                ]
             }
         }
     };
@@ -127,7 +187,9 @@ impl<S, T: FromForm> FromRequest<S> for Form<T> {
             .map_err(|why| error_response(StatusCode::UNPROCESSABLE_ENTITY, &why))
     }
 
-    fn describe(_operation: &mut Operation, _types: &mut Types) {}
+    fn describe(operation: &mut Operation, types: &mut Types) {
+        operation.form = T::parameters(types);
+    }
 }
 
 /// The request's cookies.
