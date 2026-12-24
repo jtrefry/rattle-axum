@@ -23,6 +23,7 @@ rattle_library(
         "@rattle_http//:http",
         "@rattle_json//:json",
         "@rattle_crypto//:crypto",
+        "@rattle_gzip//:gzip",
     ],
 )
 
@@ -44,5 +45,6 @@ rattle_library(
         "@rattle_http//:http",
         "@rattle_json//:json",
         "@rattle_crypto//:crypto",
+        "@rattle_gzip//:gzip",
     ],
 )

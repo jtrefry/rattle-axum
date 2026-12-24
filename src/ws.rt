@@ -21,6 +21,10 @@
 //! Each socket runs on its connection's thread, and closes when it is
 //! dropped. To send from other threads, such as a game loop, clone a
 //! [`WebSocketSender`] from [`WebSocket::sender`].
+//!
+//! For live updates that repeat most of the last one, call
+//! [`WebSocketUpgrade::compress`] first. It can cut the traffic to a few
+//! percent.
 
 use std::io;
 use std::marker::PhantomData;
@@ -30,6 +34,8 @@ use std::sync::Arc;
 use http::ws::{is_websocket_key, read_frame, websocket_accept, write_frame, Frame, OpCode};
 use http::{Buffered, Error, HeaderMap, Method, Moment, Mutex, Response, StatusCode, Version, Wire};
 use json::{FromJson, Schema, ToJson, Types};
+
+use gzip::{Compression, Deflater};
 
 use crate::call::{Call, Line};
 use crate::error::HttpError;
@@ -46,6 +52,17 @@ pub const DEFAULT_FRAMES_PER_SECOND: u32 = 50;
 
 /// Default burst of frames a peer may send at once.
 pub const DEFAULT_FRAME_BURST: u32 = 100;
+
+/// How hard to compress messages. Past this, live updates take longer and
+/// hardly get smaller.
+const COMPRESSION_LEVEL: u8 = 3;
+
+/// How the empty block at the end of each compressed message ends. It is not
+/// sent (RFC 7692).
+const FLUSH_TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+
+/// An empty last block, which ends a DEFLATE stream.
+const LAST_BLOCK: [u8; 5] = [0x01, 0x00, 0x00, 0xFF, 0xFF];
 
 /// Close codes from RFC 6455.
 pub mod close_code {
@@ -106,6 +123,9 @@ pub struct WebSocketUpgrade<Takes = String, Sends = String> {
     accept: String,
     max_message_bytes: usize,
     limit: RateLimit,
+    /// The peer can take compressed messages.
+    can_compress: bool,
+    compress: bool,
     messages: PhantomData<fn(Takes) -> Sends>,
 }
 
@@ -167,6 +187,7 @@ impl Bucket {
 impl<S, Takes: Schema, Sends: Schema> FromRequest<S> for WebSocketUpgrade<Takes, Sends> {
     fn from_request(call: &mut Call, _state: &S) -> Result<WebSocketUpgrade<Takes, Sends>, Response> {
         let accept = check_handshake(call)?;
+        let can_compress = offers_compression(call.headers());
         let Some(line) = call.take_line() else {
             return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, "server error"));
         };
@@ -175,6 +196,8 @@ impl<S, Takes: Schema, Sends: Schema> FromRequest<S> for WebSocketUpgrade<Takes,
             accept,
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             limit: RateLimit::new(),
+            can_compress,
+            compress: false,
             messages: PhantomData,
         })
     }
@@ -237,18 +260,38 @@ impl<Takes, Sends> WebSocketUpgrade<Takes, Sends> {
         self
     }
 
+    /// Compress messages, if the peer can take them, as every browser can.
+    ///
+    /// Each message is compressed with help from the ones before it, so an
+    /// update that repeats most of the last one costs a few bytes. It takes
+    /// about 450 KB for each socket, and some processor time.
+    ///
+    /// It is off by default because it can leak. Leave it off when one socket
+    /// carries a secret, such as a token, along with text that a stranger
+    /// chose: the stranger could learn the secret from the sizes.
+    pub fn compress(mut self) -> WebSocketUpgrade<Takes, Sends> {
+        self.compress = true;
+        self
+    }
+
     /// Answer `101`, and open the socket.
     pub fn accept(mut self) -> Result<WebSocket<Takes, Sends>, HttpError> {
         let mut head = Response::new(StatusCode::SWITCHING_PROTOCOLS, Vec::new());
         head.set_header("Upgrade", "websocket");
         head.set_header("Connection", "Upgrade");
         head.set_header("Sec-WebSocket-Accept", &self.accept);
+        let compress = self.compress && self.can_compress;
+        if compress {
+            // The peer starts each of its messages afresh, so this side
+            // keeps nothing between them.
+            head.set_header("Sec-WebSocket-Extensions", "permessage-deflate; client_no_context_takeover");
+        }
         let gone = |_: io::Error| HttpError::unavailable("the caller has gone");
         self.line.reader.source_mut().idle_at_most(self.line.idle).map_err(gone)?;
         let mut writer = self.line.answer(&mut head).map_err(gone)?;
         http::write_response(&mut writer, &head).map_err(gone)?;
         let closer = writer.writer().map_err(gone)?;
-        let mut socket = WebSocket::new(self.line.reader, writer, closer, self.max_message_bytes);
+        let mut socket = WebSocket::new(self.line.reader, writer, closer, self.max_message_bytes, compress);
         socket.bucket = Bucket::new(self.limit);
         Ok(socket)
     }
@@ -263,8 +306,10 @@ impl<Takes, Sends> WebSocketUpgrade<Takes, Sends> {
 pub struct WebSocket<Takes = String, Sends = String> {
     reader: Buffered,
     sender: WebSocketSender<Sends>,
-    partial: Option<(OpCode, Vec<u8>)>,
+    /// The frames so far of a message, whose first frame says what it is.
+    partial: Option<Frame>,
     max_message_bytes: usize,
+    compressed: bool,
     bucket: Bucket,
     done: bool,
     takes: PhantomData<fn(Takes)>,
@@ -311,15 +356,24 @@ impl<Takes, Sends: ToJson> WebSocket<Takes, Sends> {
 
 impl<Takes, Sends> WebSocket<Takes, Sends> {
     /// A socket that reads from `reader` and writes to `writer`.
-    pub(crate) fn new(reader: Buffered, writer: Wire, closer: Wire, max_message_bytes: usize) -> WebSocket<Takes, Sends> {
+    pub(crate) fn new(
+        reader: Buffered,
+        writer: Wire,
+        closer: Wire,
+        max_message_bytes: usize,
+        compressed: bool,
+    ) -> WebSocket<Takes, Sends> {
+        let deflater = if compressed { Some(Deflater::new(Compression::new(COMPRESSION_LEVEL))) } else { None };
+        let writer = Mutex::new(Writer { wire: writer, deflater });
         WebSocket {
             reader,
             sender: WebSocketSender {
-                inner: Arc::new(SenderInner { writer: Mutex::new(writer), closer, close_sent: AtomicBool::new(false) }),
+                inner: Arc::new(SenderInner { writer, closer, close_sent: AtomicBool::new(false) }),
                 sends: PhantomData,
             },
             partial: None,
             max_message_bytes,
+            compressed,
             bucket: Bucket::new(RateLimit::new()),
             done: false,
             takes: PhantomData,
@@ -339,7 +393,7 @@ impl<Takes, Sends> WebSocket<Takes, Sends> {
             return None;
         }
         loop {
-            let frame = match read_frame(&mut self.reader, self.max_message_bytes, true) {
+            let frame = match read_frame(&mut self.reader, self.max_message_bytes, true, self.compressed) {
                 Ok(frame) => frame,
                 Err(Error::UnexpectedEof) => {
                     self.finish();
@@ -353,7 +407,7 @@ impl<Takes, Sends> WebSocket<Takes, Sends> {
             }
             match frame.opcode {
                 OpCode::Ping => {
-                    let _ = self.sender.write(&Frame::new(OpCode::Pong, frame.payload.clone()));
+                    let _ = self.sender.write(Frame::new(OpCode::Pong, frame.payload.clone()));
                     return Some(Ok(Message::Ping(frame.payload)));
                 }
                 OpCode::Pong => return Some(Ok(Message::Pong(frame.payload))),
@@ -363,22 +417,22 @@ impl<Takes, Sends> WebSocket<Takes, Sends> {
                         return Some(Err(self.fail(Error::malformed("WebSocket message started inside another"))));
                     }
                     if frame.fin {
-                        return Some(self.message(frame.opcode, frame.payload));
+                        return Some(self.message(frame));
                     }
-                    self.partial = Some((frame.opcode, frame.payload));
+                    self.partial = Some(frame);
                 }
                 OpCode::Continuation => {
-                    let Some((opcode, mut joined)) = self.partial.take() else {
+                    let Some(mut joined) = self.partial.take() else {
                         return Some(Err(self.fail(Error::malformed("WebSocket continuation without a message"))));
                     };
-                    if joined.len().saturating_add(frame.payload.len()) > self.max_message_bytes {
+                    if joined.payload.len().saturating_add(frame.payload.len()) > self.max_message_bytes {
                         return Some(Err(self.fail(Error::BodyTooLarge)));
                     }
-                    joined.extend_from_slice(&frame.payload);
+                    joined.payload.extend_from_slice(&frame.payload);
                     if frame.fin {
-                        return Some(self.message(opcode, joined));
+                        return Some(self.message(joined));
                     }
-                    self.partial = Some((opcode, joined));
+                    self.partial = Some(joined);
                 }
             }
         }
@@ -394,8 +448,19 @@ impl<Takes, Sends> WebSocket<Takes, Sends> {
         self.sender.clone()
     }
 
-    fn message(&mut self, opcode: OpCode, payload: Vec<u8>) -> Result<Message, Error> {
-        if opcode == OpCode::Binary {
+    /// A whole message, unpacked. It may not grow past the size cap.
+    fn message(&mut self, frame: Frame) -> Result<Message, Error> {
+        let mut payload = frame.payload;
+        if frame.compressed {
+            payload.extend_from_slice(&FLUSH_TAIL);
+            payload.extend_from_slice(&LAST_BLOCK);
+            payload = match gzip::inflate(&payload, self.max_message_bytes) {
+                Ok(payload) => payload,
+                Err(gzip::Error::TooLarge) => return Err(self.fail(Error::BodyTooLarge)),
+                Err(_) => return Err(self.fail(Error::malformed("WebSocket message is not DEFLATE"))),
+            };
+        }
+        if frame.opcode == OpCode::Binary {
             return Ok(Message::Binary(payload));
         }
         match String::from_utf8(payload) {
@@ -459,8 +524,14 @@ impl<Sends> Clone for WebSocketSender<Sends> {
     }
 }
 
+/// Writes frames. Messages are compressed in the order they go out.
+struct Writer {
+    wire: Wire,
+    deflater: Option<Deflater>,
+}
+
 struct SenderInner {
-    writer: Mutex<Wire>,
+    writer: Mutex<Writer>,
     /// The same connection, to close while a write is blocked.
     closer: Wire,
     close_sent: AtomicBool,
@@ -482,10 +553,10 @@ impl<Sends> WebSocketSender<Sends> {
     /// the socket's `recv` then returns `None`.
     pub fn send(&self, message: Message) -> Result<(), Error> {
         match message {
-            Message::Text(text) => self.write(&Frame::new(OpCode::Text, text.into_bytes())),
-            Message::Binary(bytes) => self.write(&Frame::new(OpCode::Binary, bytes)),
-            Message::Ping(bytes) => self.write(&Frame::new(OpCode::Ping, bytes)),
-            Message::Pong(bytes) => self.write(&Frame::new(OpCode::Pong, bytes)),
+            Message::Text(text) => self.write(Frame::new(OpCode::Text, text.into_bytes())),
+            Message::Binary(bytes) => self.write(Frame::new(OpCode::Binary, bytes)),
+            Message::Ping(bytes) => self.write(Frame::new(OpCode::Ping, bytes)),
+            Message::Pong(bytes) => self.write(Frame::new(OpCode::Pong, bytes)),
             Message::Close(frame) => {
                 let payload = match frame {
                     Some(frame) => close_payload(frame.code, &frame.reason),
@@ -512,12 +583,19 @@ impl<Sends> WebSocketSender<Sends> {
         self.inner.close_sent.load(Ordering::SeqCst)
     }
 
-    fn write(&self, frame: &Frame) -> Result<(), Error> {
+    fn write(&self, mut frame: Frame) -> Result<(), Error> {
         let mut writer = self.inner.writer.lock();
         if self.inner.close_sent.load(Ordering::SeqCst) {
             return Err(Error::Io(io::Error::new(io::ErrorKind::NotConnected, "WebSocket is closed")));
         }
-        write_frame(&mut *writer, frame, None)
+        let writer = &mut *writer;
+        if let (Some(deflater), OpCode::Text | OpCode::Binary) = (&mut writer.deflater, frame.opcode) {
+            let mut packed = deflater.message(&frame.payload);
+            packed.truncate(packed.len().saturating_sub(FLUSH_TAIL.len()));
+            frame.payload = packed;
+            frame.compressed = true;
+        }
+        write_frame(&mut writer.wire, &frame, None)
     }
 
     fn write_close(&self, payload: Vec<u8>) -> Result<(), Error> {
@@ -525,8 +603,24 @@ impl<Sends> WebSocketSender<Sends> {
         if self.inner.close_sent.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        write_frame(&mut *writer, &Frame::new(OpCode::Close, payload), None)
+        write_frame(&mut writer.wire, &Frame::new(OpCode::Close, payload), None)
     }
+}
+
+/// Whether the peer offers compression that this side can do. An offer that
+/// asks for a smaller window or a fresh start each time is passed over, as RFC
+/// 7692 allows, and so is one with anything unknown in it.
+fn offers_compression(headers: &HeaderMap) -> bool {
+    headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-extensions")).any(|(_, value)| {
+        value.split(',').any(|offer| {
+            let mut parts = offer.split(';').map(str::trim);
+            parts.next().is_some_and(|name| name.eq_ignore_ascii_case("permessage-deflate"))
+                && parts.all(|setting| {
+                    let name = setting.split('=').next().unwrap_or("").trim();
+                    name == "client_no_context_takeover" || name == "client_max_window_bits"
+                })
+        })
+    })
 }
 
 fn has_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
@@ -651,6 +745,99 @@ mod tests {
         assert!(extract(&handshake(&pairs)).is_ok());
     }
 
+    /// The answer to a browser that offers `extensions`, from a route that
+    /// compresses, and what it sends after "hi" twice.
+    fn compressed(extensions: &str) -> (String, Vec<u8>) {
+        let mut pairs = browser();
+        pairs.push(("Sec-WebSocket-Extensions", extensions));
+        let wire = Wire::memory(client(&[]));
+        let out = wire.writer().unwrap();
+        let mut call = Call::over(handshake(&pairs), wire);
+        let upgrade = <WebSocketUpgrade as FromRequest<()>>::from_request(&mut call, &()).ok().unwrap();
+        let mut socket = upgrade.compress().accept().ok().unwrap();
+        socket.send(Message::Text("hi there, trail".to_string())).unwrap();
+        socket.send(Message::Text("hi there, trail".to_string())).unwrap();
+        let sent = out.written();
+        let end = sent.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
+        (String::from_utf8(sent[..end].to_vec()).unwrap(), sent[end..].to_vec())
+    }
+
+    #[test]
+    fn a_browser_gets_compressed_messages() {
+        let (head, sent) = compressed("permessage-deflate; client_max_window_bits");
+        assert!(head.contains("Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover\r\n"));
+        let mut reader = Buffered::new(Wire::memory(sent));
+        let (mut stream, mut sizes) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            let frame = read_frame(&mut reader, 1024, false, true).unwrap();
+            assert!(frame.compressed && frame.opcode == OpCode::Text);
+            sizes.push(frame.payload.len());
+            stream.extend(frame.payload);
+            stream.extend(FLUSH_TAIL);
+        }
+        stream.extend(LAST_BLOCK);
+        assert_eq!(gzip::inflate(&stream, 1024).unwrap(), b"hi there, trailhi there, trail");
+        // The second message leans on the first.
+        assert!(sizes[1] < sizes[0] / 2, "{sizes:?}");
+    }
+
+    #[test]
+    fn a_peer_that_cannot_take_compression_gets_none() {
+        for offer in ["", "x-webkit-deflate-frame", "permessage-deflate; server_max_window_bits=10",
+            "permessage-deflate; server_no_context_takeover", "permessage-deflate; mystery"] {
+            let (head, sent) = compressed(offer);
+            assert!(!head.contains("Extensions"), "{offer}");
+            assert_eq!(sent[..2], [0x81, 15], "{offer}");
+        }
+        // The second of two offers will do.
+        let (head, _) = compressed("permessage-deflate; server_max_window_bits=10, permessage-deflate");
+        assert!(head.contains("permessage-deflate"));
+    }
+
+    /// `text` as a browser compresses it.
+    fn packed(text: &[u8]) -> Vec<u8> {
+        let mut packed = Deflater::new(Compression::fast()).message(text);
+        packed.truncate(packed.len() - 4);
+        packed
+    }
+
+    fn compressed_socket(frames: &[Frame], max: usize) -> (WebSocket, Wire) {
+        let wire = Wire::memory(client(frames));
+        let (out, writer, closer) = (wire.writer().unwrap(), wire.writer().unwrap(), wire.writer().unwrap());
+        (WebSocket::new(Buffered::new(wire), writer, closer, max, true), out)
+    }
+
+    #[test]
+    fn reads_compressed_messages_whole_or_in_parts() {
+        let bytes = packed(b"hello hello hello");
+        let (start, rest) = bytes.split_at(3);
+        let (mut ws, _out) = compressed_socket(&[
+            Frame { fin: true, compressed: true, opcode: OpCode::Text, payload: bytes.clone() },
+            Frame { fin: false, compressed: true, opcode: OpCode::Text, payload: start.to_vec() },
+            Frame { fin: true, compressed: false, opcode: OpCode::Continuation, payload: rest.to_vec() },
+            Frame::new(OpCode::Text, b"plain".to_vec()),
+        ], 1024);
+        for wanted in ["hello hello hello", "hello hello hello", "plain"] {
+            assert_eq!(ws.recv().unwrap().unwrap(), Message::Text(wanted.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_compressed_message_cannot_grow_past_the_cap_or_be_nonsense() {
+        let bomb = Frame { fin: true, compressed: true, opcode: OpCode::Text, payload: packed(&vec![b'a'; 30_000]) };
+        assert!(bomb.payload.len() < 200);
+        let (mut ws, out) = compressed_socket(&[bomb.clone()], 1024);
+        assert!(matches!(ws.recv().unwrap(), Err(Error::BodyTooLarge)));
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Close, vec![0x03, 0xF1])]);
+        let nonsense = Frame { payload: vec![0xFF; 9], ..bomb.clone() };
+        let (mut ws, out) = compressed_socket(&[nonsense], 1024);
+        assert!(ws.recv().unwrap().is_err());
+        assert_eq!(written(&out), vec![Frame::new(OpCode::Close, vec![0x03, 0xEA])]);
+        // Without the handshake's word, a compressed frame is an error.
+        let (mut ws, _out) = socket(client(&[bomb]), 100_000);
+        assert!(ws.recv().unwrap().is_err());
+    }
+
     #[test]
     fn posts_get_405() {
         let mut request = handshake(&browser());
@@ -672,13 +859,13 @@ mod tests {
     fn socket(input: Vec<u8>, max: usize) -> (WebSocket, Wire) {
         let wire = Wire::memory(input);
         let (out, writer, closer) = (wire.writer().unwrap(), wire.writer().unwrap(), wire.writer().unwrap());
-        (WebSocket::new(Buffered::new(wire), writer, closer, max), out)
+        (WebSocket::new(Buffered::new(wire), writer, closer, max, false), out)
     }
 
     fn written(out: &Wire) -> Vec<Frame> {
         let mut reader = Buffered::new(Wire::memory(out.written()));
         let mut frames = Vec::new();
-        while let Ok(frame) = read_frame(&mut reader, 1 << 20, false) {
+        while let Ok(frame) = read_frame(&mut reader, 1 << 20, false, true) {
             frames.push(frame);
         }
         frames
@@ -695,9 +882,9 @@ mod tests {
     #[test]
     fn joins_fragments_and_answers_pings_between_them() {
         let input = client(&[
-            Frame { fin: false, opcode: OpCode::Text, payload: b"hel".to_vec() },
+            Frame { fin: false, compressed: false, opcode: OpCode::Text, payload: b"hel".to_vec() },
             Frame::new(OpCode::Ping, b"p".to_vec()),
-            Frame { fin: true, opcode: OpCode::Continuation, payload: b"lo".to_vec() },
+            Frame { fin: true, compressed: false, opcode: OpCode::Continuation, payload: b"lo".to_vec() },
             Frame::new(OpCode::Binary, vec![1, 2]),
         ]);
         let (mut ws, out) = socket(input, 1024);
@@ -722,8 +909,8 @@ mod tests {
     #[test]
     fn oversized_messages_close_with_1009() {
         let input = client(&[
-            Frame { fin: false, opcode: OpCode::Binary, payload: vec![0; 6] },
-            Frame { fin: true, opcode: OpCode::Continuation, payload: vec![0; 6] },
+            Frame { fin: false, compressed: false, opcode: OpCode::Binary, payload: vec![0; 6] },
+            Frame { fin: true, compressed: false, opcode: OpCode::Continuation, payload: vec![0; 6] },
         ]);
         let (mut ws, out) = socket(input, 10);
         assert!(matches!(ws.recv().unwrap(), Err(Error::BodyTooLarge)));
