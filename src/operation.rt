@@ -5,6 +5,17 @@
 
 use json::Value;
 
+/// A value in the query of a route, or in the form it takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    pub name: &'static str,
+    /// What it means, from the comment on its field.
+    pub summary: String,
+    /// The route refuses a call without it.
+    pub required: bool,
+    pub schema: Value,
+}
+
 /// One route, described by its handler's arguments and return type.
 ///
 /// Extractors and responses fill this in through `describe`, so a document
@@ -27,8 +38,12 @@ pub struct Operation {
     pub messages: Option<(Value, Value)>,
     /// Anybody may call it.
     pub public: bool,
-    /// How many values its handler takes from the path.
-    pub takes: usize,
+    /// Schemas of the values its handler takes from the path, in order.
+    pub captures: Vec<Value>,
+    /// What it takes from the query.
+    pub query: Vec<Parameter>,
+    /// The fields of the form it takes, when it takes one.
+    pub form: Vec<Parameter>,
 }
 
 impl Operation {
@@ -43,8 +58,23 @@ impl Operation {
             websocket: false,
             messages: None,
             public: false,
-            takes: 0,
+            captures: Vec::new(),
+            query: Vec::new(),
+            form: Vec::new(),
         }
+    }
+
+    /// The values in the path: each name, with the schema of what the handler
+    /// reads it as.
+    pub fn path_values(&self) -> Vec<(&'static str, Value)> {
+        let names = self.path.split('/').filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'));
+        names
+            .enumerate()
+            .map(|(index, name)| {
+                let schema = self.captures.get(index).cloned();
+                (name, schema.unwrap_or_else(|| Value::Object(vec![("type".to_string(), Value::String("string".to_string()))])))
+            })
+            .collect()
     }
 
     /// A name made from the method and path: `putMeUsername` for

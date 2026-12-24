@@ -6,7 +6,7 @@
 use json::Value;
 
 use crate::api::Api;
-use crate::operation::Operation;
+use crate::operation::{Operation, Parameter};
 
 fn object(fields: Vec<(&str, Value)>) -> Value {
     Value::Object(fields.into_iter().map(|(name, value)| (name.to_string(), value)).collect())
@@ -16,8 +16,30 @@ fn text(value: &str) -> Value {
     Value::String(value.to_string())
 }
 
-fn content(schema: Value) -> Value {
-    object(vec![("application/json", object(vec![("schema", schema)]))])
+fn content(media: &str, schema: Value) -> Value {
+    object(vec![(media, object(vec![("schema", schema)]))])
+}
+
+const JSON: &str = "application/json";
+
+/// The schema of a form's fields.
+fn form(fields: &[Parameter]) -> Value {
+    let properties = fields
+        .iter()
+        .map(|field| {
+            let mut schema = field.schema.clone();
+            if let (Value::Object(parts), false) = (&mut schema, field.summary.is_empty()) {
+                parts.push(("description".to_string(), text(&field.summary)));
+            }
+            (field.name, schema)
+        })
+        .collect();
+    let required = fields.iter().filter(|field| field.required).map(|field| text(field.name)).collect();
+    object(vec![
+        ("type", text("object")),
+        ("properties", object(properties)),
+        ("required", Value::Array(required)),
+    ])
 }
 
 fn describe(operation: &Operation) -> Value {
@@ -25,28 +47,44 @@ fn describe(operation: &Operation) -> Value {
     if !operation.summary.is_empty() {
         fields.push(("summary", text(&operation.summary)));
     }
-    let captures: Vec<Value> = operation
-        .path
-        .split('/')
-        .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
-        .map(|name| {
+    let mut parameters: Vec<Value> = operation
+        .path_values()
+        .into_iter()
+        .map(|(name, schema)| {
             object(vec![
                 ("name", text(name)),
                 ("in", text("path")),
                 ("required", Value::Bool(true)),
-                ("schema", object(vec![("type", text("string"))])),
+                ("schema", schema),
             ])
         })
         .collect();
-    if !captures.is_empty() {
-        fields.push(("parameters", Value::Array(captures)));
+    for value in &operation.query {
+        let mut parameter = vec![
+            ("name", text(value.name)),
+            ("in", text("query")),
+            ("required", Value::Bool(value.required)),
+            ("schema", value.schema.clone()),
+        ];
+        if !value.summary.is_empty() {
+            parameter.push(("description", text(&value.summary)));
+        }
+        parameters.push(object(parameter));
     }
-    if let Some(body) = &operation.body {
-        fields.push(("requestBody", object(vec![("required", Value::Bool(true)), ("content", content(body.clone()))])));
+    if !parameters.is_empty() {
+        fields.push(("parameters", Value::Array(parameters)));
+    }
+    let body = match &operation.body {
+        Some(body) => Some(content(JSON, body.clone())),
+        None if operation.form.is_empty() => None,
+        None => Some(content("application/x-www-form-urlencoded", form(&operation.form))),
+    };
+    if let Some(body) = body {
+        fields.push(("requestBody", object(vec![("required", Value::Bool(true)), ("content", body)])));
     }
     let mut good = vec![("description", text("OK"))];
     if let Some(answer) = &operation.answer {
-        good.push(("content", content(answer.clone())));
+        good.push(("content", content(JSON, answer.clone())));
     }
     let error = object(vec![("$ref", text("#/components/responses/Error"))]);
     let status = if operation.websocket { "101" } else { "200" };
@@ -74,7 +112,7 @@ impl Api {
             ("properties", object(vec![("error", object(vec![("type", text("string"))]))])),
             ("required", Value::Array(vec![text("error")])),
         ]);
-        let error = object(vec![("description", text("Refused, with the reason")), ("content", content(message))]);
+        let error = object(vec![("description", text("Refused, with the reason")), ("content", content(JSON, message))]);
         let mut components = vec![
             ("schemas", Value::Object(self.types().to_map())),
             ("responses", object(vec![("Error", error)])),

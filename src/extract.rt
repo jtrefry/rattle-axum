@@ -55,16 +55,16 @@ impl<S: Clone> FromRequest<S> for State<S> {
 
 /// A type that [`Path`] can hold.
 pub trait FromCaptures: Sized {
-    /// How many captures it takes.
-    fn count() -> usize;
+    /// The schema of each capture it takes, in order.
+    fn schemas(types: &mut Types) -> Vec<Value>;
 
     /// Read it from the captures, in order.
     fn from_captures(captures: &[String]) -> Option<Self>;
 }
 
 impl FromCaptures for String {
-    fn count() -> usize {
-        1
+    fn schemas(types: &mut Types) -> Vec<Value> {
+        vec![String::schema(types)]
     }
 
     fn from_captures(captures: &[String]) -> Option<String> {
@@ -75,8 +75,8 @@ impl FromCaptures for String {
 macro_rules! integer_captures {
     ($($integer:ty)*) => {$(
         impl FromCaptures for $integer {
-            fn count() -> usize {
-                1
+            fn schemas(types: &mut Types) -> Vec<Value> {
+                vec![<$integer>::schema(types)]
             }
 
             fn from_captures(captures: &[String]) -> Option<$integer> {
@@ -89,8 +89,10 @@ macro_rules! integer_captures {
 integer_captures!(i64 i32 u64 u32 u16 u8 usize);
 
 impl<A: FromCaptures, B: FromCaptures> FromCaptures for (A, B) {
-    fn count() -> usize {
-        2
+    fn schemas(types: &mut Types) -> Vec<Value> {
+        let mut all = A::schemas(types);
+        all.extend(B::schemas(types));
+        all
     }
 
     fn from_captures(captures: &[String]) -> Option<(A, B)> {
@@ -99,8 +101,11 @@ impl<A: FromCaptures, B: FromCaptures> FromCaptures for (A, B) {
 }
 
 impl<A: FromCaptures, B: FromCaptures, C: FromCaptures> FromCaptures for (A, B, C) {
-    fn count() -> usize {
-        3
+    fn schemas(types: &mut Types) -> Vec<Value> {
+        let mut all = A::schemas(types);
+        all.extend(B::schemas(types));
+        all.extend(C::schemas(types));
+        all
     }
 
     fn from_captures(captures: &[String]) -> Option<(A, B, C)> {
@@ -114,8 +119,8 @@ impl<S, T: FromCaptures> FromRequest<S> for Path<T> {
         T::from_captures(call.captures()).map(Path).ok_or_else(|| error_response(StatusCode::NOT_FOUND, "not found"))
     }
 
-    fn describe(operation: &mut Operation, _types: &mut Types) {
-        operation.takes = T::count();
+    fn describe(operation: &mut Operation, types: &mut Types) {
+        operation.captures = T::schemas(types);
     }
 }
 
@@ -127,7 +132,9 @@ impl<S, T: FromForm> FromRequest<S> for Query<T> {
             .map_err(|why| error_response(StatusCode::UNPROCESSABLE_ENTITY, &why))
     }
 
-    fn describe(_operation: &mut Operation, _types: &mut Types) {}
+    fn describe(operation: &mut Operation, types: &mut Types) {
+        operation.query.extend(T::parameters(types));
+    }
 }
 
 /// A typed JSON body.
