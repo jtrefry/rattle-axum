@@ -166,6 +166,12 @@ These standard items may panic, so an app with `#![never_panics]` cannot use the
 
 `service!` is `routes!` with a choice of who may call a route that is not public (`signed_in`, or `keyed` for one key for the whole service) and a function that runs before every call. That function can refuse, lock all but the public routes, or give every response a header with `call.always(name, value)`. [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) are built on it. Keys are compared as SHA-256 digests in constant time with `token_allowed`.
 
+## See it in a live game
+
+[![A hiker on a forest path at a coiled golden rattlesnake, with a red ring that shows how far it can bite.](https://raw.githubusercontent.com/jtrefry/rattle-trail/main/docs/images/trail.jpg)](https://rattletrail.com)
+
+**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. Its pages, its records API, and its live WebSocket world all run on this library. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
+
 ## Clone
 
 Develop on x86-64 Linux. Sibling clones under one parent folder are the local Bazel layout:
