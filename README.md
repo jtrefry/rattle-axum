@@ -134,6 +134,7 @@ fn live(SignedIn(me): SignedIn, State(app): State<App>, upgrade: WebSocketUpgrad
 - `receive` and `send_json` use the types that the route is documented with. `recv` and `send` use text and bytes.
 - A message over 64 KiB closes the socket. `max_message_size` changes that.
 - A peer may send 50 frames a second on average, with bursts of 100. `rate_limit` changes that.
+- `upgrade.compress()` before `accept` compresses messages, for every browser and any client that offers `permessage-deflate`. Each message is compressed with help from the ones before it, so live updates that repeat most of the last one shrink to a few percent. It is off until you ask, because sizes can leak: leave it off when one socket carries a secret along with text that a stranger chose. It takes about 450 KB for each socket.
 - A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) is closed, so clients should send a heartbeat more often than that.
 - Each open socket holds a thread and counts toward `max_connections`. Stopping the server does not wait for open sockets.
 
@@ -178,7 +179,7 @@ git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, and `rattle_crypto` at `../rattle-crypto`.
+`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, `rattle_crypto` at `../rattle-crypto`, and `rattle_gzip` at `../rattle-gzip`.
 
 ## Build and test
 
