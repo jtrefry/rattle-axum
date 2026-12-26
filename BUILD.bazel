@@ -11,9 +11,9 @@ rattle_library(
     deps = [
         "//core:axum_core",
         "@rattle//library/std",
-        "@rattle_base//:base",
-        "@rattle_http//:http",
-        "@rattle_json//:json",
+        "@rattle_framework_base//:base",
+        "@rattle_framework_http//:http",
+        "@rattle_framework_json//:json",
     ],
 )
 
@@ -33,8 +33,8 @@ rattle_library(
     deps = [
         "//core:axum_core",
         "@rattle//library/std",
-        "@rattle_base//:base",
-        "@rattle_http//:http",
-        "@rattle_json//:json",
+        "@rattle_framework_base//:base",
+        "@rattle_framework_http//:http",
+        "@rattle_framework_json//:json",
     ],
 )
