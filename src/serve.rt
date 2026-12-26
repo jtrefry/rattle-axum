@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum_core::{
+    error_response, log_answer, new_request_id, request_id, shown, Call, Counted, Line, REQUEST_ID_HEADER,
+};
+use base::{log, pause, spawn, Moment};
 use http::{
-    Buffered, Error, Limits, Method, Moment, Response, StatusCode, Wire, log, pause, read_request,
-    spawn, write_response, write_response_head,
+    read_request, write_response, write_response_head, Buffered, Error, Limits, Method, Response, StatusCode, Wire,
 };
 
-use crate::call::{Call, Line};
-use crate::request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
-use crate::response::{error_response, shown};
 use crate::service::Service;
 
 /// Limits and timeouts for [`run`](crate::run).
@@ -80,22 +80,6 @@ impl Stopping {
 impl Default for Stopping {
     fn default() -> Stopping {
         Stopping::new()
-    }
-}
-
-/// Counts one of something, until dropped.
-pub(crate) struct Counted(Arc<AtomicUsize>);
-
-impl Counted {
-    pub(crate) fn new(count: &Arc<AtomicUsize>) -> Counted {
-        count.fetch_add(1, Ordering::SeqCst);
-        Counted(Arc::clone(count))
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -263,6 +247,3 @@ fn refuse(writer: &mut Wire, error: &Error) {
     let _ = write_response(writer, &response);
 }
 
-pub(crate) fn log_answer(about: &str, response: &Response, started: Moment) {
-    log(&format!("{about} status={} duration_ms={}", response.status().as_u16(), started.elapsed().as_millis()));
-}

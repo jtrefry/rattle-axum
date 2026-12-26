@@ -10,14 +10,10 @@ rattle_library(
     unproved_tests = [
         "tests",
         "bearer-tests",
-        "form-tests",
-        "origin-tests",
-        "path-tests",
-        "query-tests",
-        "request_id-tests",
         "ws-tests",
     ],
     deps = [
+        "//core:axum_core",
         "@rattle//library/std",
         "@rattle_base//:base",
         "@rattle_http//:http",
@@ -41,6 +37,7 @@ rattle_library(
     const_eval = True,
     proved = False,
     deps = [
+        "//core:axum_core",
         "@rattle//library/std",
         "@rattle_base//:base",
         "@rattle_http//:http",

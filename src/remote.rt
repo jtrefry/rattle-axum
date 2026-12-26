@@ -4,12 +4,10 @@
 
 use std::time::Duration;
 
+use axum_core::{shown, HttpError};
 use base::log;
 use http::{Client, HeaderMap, Limits, Method, StatusCode};
 use json::{FromJson, ToJson, Value};
-
-use crate::error::HttpError;
-use crate::response::shown;
 
 /// A client for an API that takes and answers JSON, such as one made with
 /// `rattle-tiny-api`:

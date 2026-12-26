@@ -5,55 +5,39 @@
 //! Write handlers as ordinary functions, list them in [`routes!`], and start
 //! the server with [`run`]. The list is also the documentation: see [`api`].
 //!
+//! What a handler works with is in `axum-core`, which add-ons are built on, and
+//! has the same names here.
+//!
 //! The whole library is proved not to panic. An app with `#![never_panics]`
 //! is too, handlers included, since [`routes!`] calls each one directly.
 
 #![dialect(Rust)]
 #![never_panics]
 
-mod api;
 mod bearer;
-mod call;
-mod error;
-mod extract;
-mod form;
 mod handler;
 mod openapi;
-mod operation;
-mod origin;
-mod path;
-mod query;
 mod refuse;
 mod remote;
-mod request_id;
-mod response;
 mod run;
 mod serve;
 mod service;
-mod stream;
 pub mod ws;
 
-pub use api::Api;
-pub use base::{log, pause, print, random_bytes, spawn, unix_time, Moment, Mutex, MutexGuard, Watched};
+pub use axum_core::{
+    error_response, form_field, form_parameter, http, json, log, new_request_id, pause, print, random_bytes,
+    refuse_cross_site, request_id, same_origin, shown, spawn, unauthorized, unix_time, with, Answered, Api, Call, Caller,
+    Cookies, Dict, Form, FromCaptures, FromField, FromForm, FromRequest, HttpError, IntoResponse, Json, JsonText, Moment,
+    Mutex, MutexGuard, Operation, Parameter, Parts, Path, Query, State, Stream, Watched, With, REQUEST_ID_HEADER,
+};
 pub use bearer::{bearer_token, token_allowed};
-pub use call::Call;
-pub use error::HttpError;
-pub use extract::{FromCaptures, FromRequest, Json, Path, Query, State};
-pub use form::{form_field, form_parameter, Cookies, Form, FromField, FromForm};
-pub use handler::{found, Caller, Found, Handler, Ready, StartsWithCaller};
-pub use http;
-pub use json;
-pub use json::Dict;
-pub use operation::{Operation, Parameter};
-pub use origin::{refuse_cross_site, same_origin};
-pub use refuse::an_earlier_route_takes_its_requests;
+pub use handler::{found, Found, Handler, Ready, StartsWithCaller};
+pub use openapi::openapi;
+pub use refuse::{an_earlier_route_takes_its_requests, the_path_captures_too_little_for_its_handler};
 pub use remote::Remote;
-pub use request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
-pub use response::{error_response, shown, with, Answered, IntoResponse, JsonText, With};
 pub use run::{argument, exit, run, run_until, Stop};
 pub use serve::{converse, serve_until, Connection, ServeConfig, Stopping};
 pub use service::{api, call, Routes, Service};
-pub use stream::{Parts, Stream};
 
 #[cfg(test)]
 mod tests;

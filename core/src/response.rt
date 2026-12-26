@@ -179,7 +179,7 @@ impl<R: IntoResponse> IntoResponse for With<R> {
 }
 
 /// What a handler returns once it has answered on the connection itself, as
-/// with a [`WebSocket`](crate::ws::WebSocket) or [`Parts`](crate::Parts).
+/// with a `axum::ws::WebSocket` or [`Parts`](crate::Parts).
 pub struct Answered;
 
 impl IntoResponse for Answered {

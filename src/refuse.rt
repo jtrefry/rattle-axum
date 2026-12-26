@@ -5,7 +5,9 @@
 
 #![dialect(Rattle)]
 
-use crate::path::can_run;
+use axum_core::path::{can_run, captures_in};
+
+use crate::handler::Handler;
 
 /// Stop the build if one of `routes` before `route` takes all its requests.
 /// Only [`routes!`](crate::routes) calls it, in the compiler.
@@ -14,6 +16,18 @@ pub const fn an_earlier_route_takes_its_requests(routes: &[&str], route: &str)
     panics_only_if { ⊤ }
 {
     if !can_run(routes, route) {
+        panic!();
+    }
+}
+
+/// Stop the build if `handler` wants more from its path than `path` captures.
+/// Only [`routes!`](crate::routes) calls it, in the compiler.
+#[partial]
+pub const fn the_path_captures_too_little_for_its_handler<S, T, H: Handler<S, T>>(_handler: &H, path: &str)
+    panics_only_if { ⊤ }
+{
+    let count = captures_in(path);
+    if H::FIRST > count || H::SECOND > count || H::THIRD > count || H::FOURTH > count || H::FIFTH > count || H::SIXTH > count {
         panic!();
     }
 }

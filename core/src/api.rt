@@ -6,18 +6,18 @@ use json::Types;
 
 use crate::operation::Operation;
 
-/// Every route of a service. [`api`](crate::api) makes one.
+/// Every route of a service. `axum::api` makes one.
 pub struct Api {
-    pub(crate) operations: Vec<Operation>,
-    pub(crate) types: Types,
-    pub(crate) problems: Vec<String>,
+    pub operations: Vec<Operation>,
+    pub types: Types,
     /// Every route that is not public needs a Bearer key.
     pub keyed: bool,
 }
 
 impl Api {
-    pub(crate) fn new() -> Api {
-        Api { operations: Vec::new(), types: Types::new(), problems: Vec::new(), keyed: false }
+    /// No routes yet.
+    pub fn new() -> Api {
+        Api { operations: Vec::new(), types: Types::new(), keyed: false }
     }
 
     /// What every route takes and answers, in the order they were written.
@@ -29,9 +29,10 @@ impl Api {
     pub fn types(&self) -> &Types {
         &self.types
     }
+}
 
-    /// What is wrong with the routes. A server with a problem does not start.
-    pub fn problems(&self) -> &[String] {
-        &self.problems
+impl Default for Api {
+    fn default() -> Api {
+        Api::new()
     }
 }

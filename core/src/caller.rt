@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MIT
+
+//! Who is calling.
+
+/// An extractor that says who is calling, and refuses everybody else.
+///
+/// Unless a route says `public`, its handler's first argument must be one, so
+/// nothing else about the request is read before the caller is known.
+pub trait Caller {}

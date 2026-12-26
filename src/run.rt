@@ -8,10 +8,11 @@ use std::net::{SocketAddr, TcpListener};
 use std::process::ExitCode;
 use std::signal::{Signal, Signals};
 
-use crate::response::shown;
-use crate::serve::{serve_until, ServeConfig, Stopping};
-use crate::service::{api, Service};
+use axum_core::shown;
 use base::{log, spawn};
+
+use crate::serve::{serve_until, ServeConfig, Stopping};
+use crate::service::Service;
 
 /// Hears `SIGINT` and `SIGTERM`, so the server can stop cleanly.
 pub struct Stop {
@@ -48,9 +49,6 @@ pub fn run<A: Service>(service: A, address: SocketAddr, config: ServeConfig) -> 
 
 /// [`run`], for a program that has started threads since it made `stop`.
 pub fn run_until<A: Service>(stop: Stop, service: A, address: SocketAddr, config: ServeConfig) -> io::Result<()> {
-    if let Some(problem) = api::<A>().problems().first() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, problem.as_str()));
-    }
     let listener = TcpListener::bind(address)?;
     log(&format!("listening on http://{address}"));
     let stopping = Stopping::new();

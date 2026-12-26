@@ -17,6 +17,10 @@ use crate::response::{error_response, shown};
 /// A handler may take up to six extractors. They run in order, and the first
 /// to fail answers the request with its error response.
 pub trait FromRequest<S>: Sized {
+    /// How many of the path's captures it takes. The build stops if a route
+    /// has fewer. An extractor that holds a [`Path`] passes its number on.
+    const CAPTURES: usize = 0;
+
     /// Extract `Self`, or answer with an error response.
     fn from_request(call: &mut Call, state: &S) -> Result<Self, Response>;
 
@@ -54,6 +58,9 @@ impl<S: Clone> FromRequest<S> for State<S> {
 
 /// A type that [`Path`] can hold.
 pub trait FromCaptures: Sized {
+    /// How many captures it takes.
+    const COUNT: usize = 1;
+
     /// The schema of each capture it takes, in order.
     fn schemas(types: &mut Types) -> Vec<Value>;
 
@@ -88,6 +95,8 @@ macro_rules! integer_captures {
 integer_captures!(i64 i32 u64 u32 u16 u8 usize);
 
 impl<A: FromCaptures, B: FromCaptures> FromCaptures for (A, B) {
+    const COUNT: usize = 2;
+
     fn schemas(types: &mut Types) -> Vec<Value> {
         let mut all = A::schemas(types);
         all.extend(B::schemas(types));
@@ -100,6 +109,8 @@ impl<A: FromCaptures, B: FromCaptures> FromCaptures for (A, B) {
 }
 
 impl<A: FromCaptures, B: FromCaptures, C: FromCaptures> FromCaptures for (A, B, C) {
+    const COUNT: usize = 3;
+
     fn schemas(types: &mut Types) -> Vec<Value> {
         let mut all = A::schemas(types);
         all.extend(B::schemas(types));
@@ -114,6 +125,8 @@ impl<A: FromCaptures, B: FromCaptures, C: FromCaptures> FromCaptures for (A, B, 
 }
 
 impl<S, T: FromCaptures> FromRequest<S> for Path<T> {
+    const CAPTURES: usize = T::COUNT;
+
     fn from_request(call: &mut Call, _state: &S) -> Result<Path<T>, Response> {
         T::from_captures(call.captures()).map(Path).ok_or_else(|| error_response(StatusCode::NOT_FOUND, "not found"))
     }

@@ -3,17 +3,16 @@
 //! One request on its way through a service.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base::Moment;
+use base::{log, Moment};
 use http::{Buffered, HeaderMap, Method, Request, Response, StatusCode, Wire};
 
 use crate::path;
 use crate::request_id::REQUEST_ID_HEADER;
 use crate::response::error_response;
-use crate::serve::{log_answer, Counted};
 
 /// A request, the values its path captured, and its connection.
 pub struct Call {
@@ -22,13 +21,15 @@ pub struct Call {
     captures: Vec<String>,
     /// No route but a public one may answer.
     locked: bool,
+    /// Nobody may learn which routes there are.
+    hidden: bool,
     /// Headers for every response that lacks them.
     always: Vec<(&'static str, &'static str)>,
     line: Option<Line>,
 }
 
 /// The connection a request came on, for an extractor that answers by itself.
-pub(crate) struct Line {
+pub struct Line {
     pub reader: Buffered,
     /// Set once something has been written on it.
     pub used: Arc<AtomicBool>,
@@ -80,9 +81,10 @@ impl Call {
         Call::on(request, line)
     }
 
-    pub(crate) fn on(request: Request, line: Line) -> Call {
+    /// A call for `request`, which came on `line`. The server makes it.
+    pub fn on(request: Request, line: Line) -> Call {
         let id = request.headers().get(REQUEST_ID_HEADER).unwrap_or("").to_string();
-        Call { request, id, captures: Vec::new(), locked: false, always: Vec::new(), line: Some(line) }
+        Call { request, id, captures: Vec::new(), locked: false, hidden: false, always: Vec::new(), line: Some(line) }
     }
 
     /// The request.
@@ -105,6 +107,12 @@ impl Call {
         self.locked = true;
     }
 
+    /// Answer `401`, and not `404` or `405`, when no route fits. So a stranger
+    /// cannot find out which routes there are.
+    pub fn hide_routes(&mut self) {
+        self.hidden = true;
+    }
+
     /// Give the response this header, unless it has its own `name` by then.
     /// The first value asked for wins. It reaches bodies sent in parts too.
     pub fn always(&mut self, name: &'static str, value: &'static str) {
@@ -113,30 +121,31 @@ impl Call {
         }
     }
 
-    /// Add what [`Call::always`] asked for, for [`routes!`](crate::routes).
+    /// Add what [`Call::always`] asked for, for `axum::routes!`.
     pub fn finish(&self, mut response: Response) -> Response {
         add_missing(&mut response, &self.always);
         response
     }
 
     /// The connection, for an extractor that answers by itself.
-    pub(crate) fn take_line(&mut self) -> Option<Line> {
+    pub fn take_line(&mut self) -> Option<Line> {
         let mut line = self.line.take()?;
         line.always = self.always.clone();
         line.id = self.id.clone();
         Some(line)
     }
 
-    pub(crate) fn is_locked(&self) -> bool {
+    /// Whether only public routes may answer.
+    pub fn is_locked(&self) -> bool {
         self.locked
     }
 
-    /// Whether the path fits `pattern`, for [`routes!`](crate::routes).
+    /// Whether the path fits `pattern`, for `axum::routes!`.
     pub fn fits(&self, pattern: &str) -> bool {
         path::fits(pattern, self.request.uri().path())
     }
 
-    /// Whether this asks for `method`, for [`routes!`](crate::routes). A
+    /// Whether this asks for `method`, for `axum::routes!`. A
     /// `HEAD` runs the `GET` handler, and `serve` leaves out the body.
     pub fn asks(&self, method: &str) -> bool {
         match self.request.method() {
@@ -145,13 +154,14 @@ impl Call {
         }
     }
 
-    pub(crate) fn capture(&mut self, pattern: &str) {
+    /// Keep what the path captures for `pattern`, which it fits.
+    pub fn capture(&mut self, pattern: &str) {
         self.captures = path::captures(pattern, self.request.uri().path());
     }
 
-    /// The answer when no route fits, for [`routes!`](crate::routes).
+    /// The answer when no route fits, for `axum::routes!`.
     pub fn missing(&self, path_fits: bool) -> Response {
-        if self.locked {
+        if self.locked || self.hidden {
             return unauthorized();
         }
         if path_fits {
@@ -174,6 +184,29 @@ fn add_missing(response: &mut Response, headers: &[(&'static str, &'static str)]
     }
 }
 
-pub(crate) fn unauthorized() -> Response {
+/// `401`, with the same text for whatever is wrong.
+pub fn unauthorized() -> Response {
     error_response(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
+/// Counts one of something, until dropped.
+pub struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    /// Add one to `count`, until this is dropped.
+    pub fn new(count: &Arc<AtomicUsize>) -> Counted {
+        count.fetch_add(1, Ordering::SeqCst);
+        Counted(Arc::clone(count))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Write a request's line in the log.
+pub fn log_answer(about: &str, response: &Response, started: Moment) {
+    log(&format!("{about} status={} duration_ms={}", response.status().as_u16(), started.elapsed().as_millis()));
 }

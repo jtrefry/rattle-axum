@@ -49,6 +49,34 @@ pub fn capture_count(pattern: &str) -> usize {
     parts(pattern).filter(|part| is_capture(part)).count()
 }
 
+/// [`capture_count`], in the compiler.
+pub const fn captures_in(pattern: &str) -> usize {
+    let bytes = pattern.as_bytes();
+    let mut count = 0usize;
+    let mut at = 0;
+    // The first byte of this segment, or `/` before there is one, and the
+    // byte before this one.
+    let mut first = b'/';
+    let mut last = b'/';
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'/' {
+            if first == b'{' && last == b'}' {
+                count = count.saturating_add(1);
+            }
+            first = b'/';
+        } else if first == b'/' {
+            first = byte;
+        }
+        last = byte;
+        at += 1;
+    }
+    if first == b'{' && last == b'}' {
+        count = count.saturating_add(1);
+    }
+    count
+}
+
 /// Whether `route` can ever run: no earlier one of `routes` takes all of its
 /// requests. Each is a method, a space, and a path.
 pub const fn can_run(routes: &[&str], route: &str) -> bool {
@@ -106,6 +134,17 @@ const fn covers(earlier: &[u8], route: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_compiler_counts_captures_as_the_router_does() {
+        for (pattern, count) in [
+            ("/", 0), ("/a/b", 0), ("/{a}", 1), ("/a/{b}/c/{d}", 2), ("{a}/{b}/", 2), ("/file-{id}", 0), ("/{id}.txt", 0),
+            ("/{", 0), ("/}{", 0), ("//{a}//", 1), ("/{}", 1),
+        ] {
+            assert_eq!(captures_in(pattern), count, "{pattern}");
+            assert_eq!(capture_count(pattern), count, "{pattern}");
+        }
+    }
 
     #[test]
     fn paths_fit_by_segment() {

@@ -20,6 +20,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
         "good",
         "unchecked",
         "shadowed",
+        "short",
         "crash",
     ]
 ]

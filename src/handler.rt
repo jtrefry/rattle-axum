@@ -7,12 +7,7 @@ use std::marker::PhantomData;
 use http::Response;
 use json::Types;
 
-use crate::api::Api;
-use crate::call::{unauthorized, Call};
-use crate::extract::FromRequest;
-use crate::operation::Operation;
-use crate::path::capture_count;
-use crate::response::IntoResponse;
+use axum_core::{unauthorized, Api, Call, Caller, FromRequest, IntoResponse, Operation};
 
 /// A function whose arguments are all extractors ([`FromRequest`]), up to six
 /// of them:
@@ -23,6 +18,14 @@ use crate::response::IntoResponse;
 ///
 /// `T` only tells the impls apart; callers never name it.
 pub trait Handler<S, T> {
+    /// How many of the path's captures each argument takes.
+    const FIRST: usize = 0;
+    const SECOND: usize = 0;
+    const THIRD: usize = 0;
+    const FOURTH: usize = 0;
+    const FIFTH: usize = 0;
+    const SIXTH: usize = 0;
+
     /// Run the handler. The first extractor to fail answers.
     fn run(&self, call: &mut Call, state: &S) -> Response;
 
@@ -30,23 +33,19 @@ pub trait Handler<S, T> {
     fn describe(&self, operation: &mut Operation, types: &mut Types);
 }
 
-/// An extractor that says who is calling, and refuses everybody else.
-///
-/// Unless a route says `public`, its handler's first argument must be one, so
-/// nothing else about the request is read before the caller is known.
-pub trait Caller {}
-
 /// Arguments that start with a [`Caller`].
 pub trait StartsWithCaller {}
 
 macro_rules! handler {
-    ($($argument:ident)*) => {
+    ($($argument:ident $place:ident)*) => {
         impl<S, Function, Reply, $($argument),*> Handler<S, ($($argument,)*)> for Function
         where
             Function: Fn($($argument),*) -> Reply,
             Reply: IntoResponse,
             $($argument: FromRequest<S>,)*
         {
+            $(const $place: usize = $argument::CAPTURES;)*
+
             #[allow(non_snake_case, unused_variables)]
             fn run(&self, call: &mut Call, state: &S) -> Response {
                 $(
@@ -73,12 +72,12 @@ macro_rules! starts_with_caller {
 }
 
 handler!();
-handler!(A);
-handler!(A B);
-handler!(A B C);
-handler!(A B C D);
-handler!(A B C D E);
-handler!(A B C D E F);
+handler!(A FIRST);
+handler!(A FIRST B SECOND);
+handler!(A FIRST B SECOND C THIRD);
+handler!(A FIRST B SECOND C THIRD D FOURTH);
+handler!(A FIRST B SECOND C THIRD D FOURTH E FIFTH);
+handler!(A FIRST B SECOND C THIRD D FOURTH E FIFTH F SIXTH);
 starts_with_caller!();
 starts_with_caller!(B);
 starts_with_caller!(B C);
@@ -146,9 +145,6 @@ impl<'a, H, T> Ready<'a, H, T> {
         operation.summary = lines.join(" ").trim().to_string();
         operation.public = self.public;
         self.handler.describe(&mut operation, &mut api.types);
-        if operation.captures.len() > capture_count(path) {
-            api.problems.push(format!("{method} {path} captures too little for its handler's Path"));
-        }
         api.operations.push(operation);
     }
 }

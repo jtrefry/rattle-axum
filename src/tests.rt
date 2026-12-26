@@ -2,7 +2,7 @@
 
 //! Whole services, in memory and over the network.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
@@ -13,7 +13,7 @@ use http::{Buffered, HeaderMap, Limits, Method, Request, Response, StatusCode, U
 
 use crate::ws::{Message, WebSocketUpgrade};
 use crate::{
-    api, bearer_token, call, routes, serve_until, service, token_allowed, with, Answered, Call, Caller, Form, FromForm,
+    api, bearer_token, call, openapi, routes, serve_until, service, token_allowed, with, Answered, Call, Caller, Form, FromForm,
     FromRequest, HttpError, IntoResponse, Json, JsonText, Operation, Path, Query, ServeConfig, State, Stopping, Stream,
 };
 
@@ -207,14 +207,13 @@ fn a_route_that_is_not_public_needs_its_caller_first() {
 #[test]
 fn a_service_describes_itself() {
     let api = api::<App>();
-    assert!(api.problems().is_empty());
     let rename = api.operations().iter().find(|operation| operation.method == "PUT").unwrap();
     assert_eq!(rename.id(), "putTasksId");
     assert_eq!(rename.summary, "Rename a task, and say who did");
     assert!(!rename.public);
     let live = api.operations().iter().find(|operation| operation.websocket).unwrap();
     assert!(live.messages.is_some());
-    let document = json::to_string(&api.openapi("Test", "1")).unwrap();
+    let document = json::to_string(&openapi(&api, "Test", "1")).unwrap();
     for part in [
         r##""requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
         r##""200":{"description":"OK","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
@@ -231,19 +230,6 @@ fn a_service_describes_itself() {
         assert!(document.contains(part), "{part} is not in {document}");
     }
     assert!(!document.contains("securitySchemes"));
-}
-
-struct Short;
-
-fn too_many(Path((a, b)): Path<(String, String)>) -> String {
-    format!("{a}{b}")
-}
-
-routes! { Short { GET "/one/{a}" public => too_many } }
-
-#[test]
-fn a_path_that_captures_too_little_is_a_problem() {
-    assert_eq!(api::<Short>().problems(), ["GET /one/{a} captures too little for its handler's Path".to_string()]);
 }
 
 /// Every route but the public one needs the key.
@@ -296,7 +282,95 @@ fn a_key_guards_everything_not_public() {
     for header in ["X-Seen: 1\r\n", "X-Mine: framework\r\n", "x-request-id: caller-1\r\n"] {
         assert!(sent.contains(header), "{header} is not in {sent}");
     }
-    assert!(json::to_string(&api::<Keyed>().openapi("Test", "1")).unwrap().contains("securitySchemes"));
+    assert!(json::to_string(&openapi(&api::<Keyed>(), "Test", "1")).unwrap().contains("securitySchemes"));
+}
+
+/// An app whose handlers name their caller, with checks of its own.
+struct Checked;
+
+/// Whoever has the key.
+struct Key;
+
+impl Caller for Key {}
+
+impl<S> FromRequest<S> for Key {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Key, Response> {
+        match call.headers().get("x-key") {
+            Some("secret") => Ok(Key),
+            _ => Err(crate::unauthorized()),
+        }
+    }
+
+    fn describe(operation: &mut Operation, _types: &mut json::Types) {
+        operation.caller = Some("bearer");
+    }
+}
+
+fn hide_from_strangers(_app: &Checked, call: &mut Call) -> Option<Response> {
+    if call.headers().get("x-key") != Some("secret") {
+        call.hide_routes();
+    }
+    None
+}
+
+fn refuse_busy(_app: &Checked, call: &mut Call) -> Option<Response> {
+    call.always("X-Checked", "busy");
+    call.headers().get("x-busy").map(|_| HttpError::unavailable("busy").into())
+}
+
+fn count(_app: &Checked, call: &mut Call) -> Option<Response> {
+    call.always("X-Counted", "1");
+    None
+}
+
+fn secret(_key: Key) -> &'static str {
+    "secret"
+}
+
+routes! { Checked, [hide_from_strangers, refuse_busy, count] {
+    GET "/health" public => health,
+    GET "/notes" => secret,
+} }
+
+#[test]
+fn a_stranger_cannot_find_out_which_routes_there_are() {
+    let ask = |method, path, headers: &[(&str, &str)]| text(&call(&Checked, &request(method, path, headers, "")));
+    let no = (401, r#"{"error":"unauthorized"}"#.to_string());
+    for (method, path) in [(Method::Get, "/notes"), (Method::Post, "/notes"), (Method::Get, "/nowhere"), (Method::Post, "/health")] {
+        assert_eq!(ask(method.clone(), path, &[]), no, "{path}");
+        assert_eq!(ask(method, path, &[("X-Key", "wrong")]), no, "{path}");
+    }
+    let key = [("X-Key", "secret")];
+    assert_eq!(ask(Method::Get, "/health", &[]).0, 200);
+    assert_eq!(ask(Method::Get, "/notes", &key), (200, "secret".to_string()));
+    assert_eq!(ask(Method::Get, "/nowhere", &key).0, 404);
+    assert_eq!(ask(Method::Post, "/notes", &key).0, 405);
+}
+
+#[test]
+fn checks_run_in_order_and_the_first_refusal_answers() {
+    let ask = |headers: &[(&str, &str)]| call(&Checked, &request(Method::Get, "/health", headers, ""));
+    let fine = ask(&[]);
+    assert_eq!((fine.status().as_u16(), fine.headers().get("x-counted")), (200, Some("1")));
+    let refused = ask(&[("X-Busy", "1")]);
+    assert_eq!((refused.status().as_u16(), refused.headers().get("x-counted")), (503, None));
+    assert_eq!(refused.headers().get("x-checked"), Some("busy"));
+}
+
+fn store(State(kind): State<ErrorKind>) -> Result<&'static str, HttpError> {
+    Err(std::io::Error::new(kind, "/var/lib/app/secret-name is broken"))?;
+    Ok("never")
+}
+
+routes! { ErrorKind { GET "/" public => store } }
+
+#[test]
+fn an_error_from_storage_keeps_its_details_from_the_caller() {
+    for (kind, status) in [(ErrorKind::InvalidInput, 400), (ErrorKind::PermissionDenied, 500), (ErrorKind::Other, 500)] {
+        let (got, body) = text(&call(&kind, &request(Method::Get, "/", &[], "")));
+        assert_eq!(got, status);
+        assert!(!body.contains("secret-name"), "{body}");
+    }
 }
 
 #[test]

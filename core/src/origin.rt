@@ -17,7 +17,7 @@ pub fn same_origin(request: &Request) -> bool {
 }
 
 /// Refuse a call that can change state and comes from a page on another site,
-/// for [`routes!`](crate::routes).
+/// for `axum::routes!`.
 ///
 /// For any method but GET, HEAD, and OPTIONS, a `Sec-Fetch-Site` header must
 /// say `same-origin` or `none`, and an `Origin` header must match the `Host`.
@@ -33,7 +33,7 @@ pub fn refuse_cross_site<A>(_app: &A, call: &mut Call) -> Option<Response> {
 /// Whether the browser headers show a request from this origin or from no
 /// page at all, whatever its method. A WebSocket handshake is a `GET`, so it
 /// is checked with this.
-pub(crate) fn same_origin_headers(headers: &HeaderMap) -> bool {
+pub fn same_origin_headers(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         let site = site.trim();
         if !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")) {
