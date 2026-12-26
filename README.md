@@ -186,7 +186,7 @@ If the handler stops in the middle, the connection closes and the browser can te
 
 ## Write an add-on or a framework
 
-- **An add-on** should depend on `@rattle_axum//core:axum_core`, not on `axum`. It has the same names, without the server.
+- **An add-on** should depend on `@rattle_framework_axum//core:axum_core`, not on `axum`. It has the same names, without the server.
 - **Your own kind of caller** is a type that implements `Caller` and `FromRequest`.
 - **An argument that reads a long body in parts** should call `Call::take_body`. A body that is longer than the server's limit is normally refused with `413`, but one that is read this way can have any length. Set a limit of your own.
 - **An argument type that contains a `Path`** should set `CAPTURES` to the same number as that `Path`. The compiler needs it to check the routes.
@@ -203,12 +203,12 @@ python3 libs/rattle-framework/scripts/app.py add axum
 
 It also adds any other libraries that this one needs.
 
-If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_axum//:axum` to the `deps` in `BUILD.bazel`:
+If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_framework_axum//:axum` to the `deps` in `BUILD.bazel`:
 
 ```
-bazel_dep(name = "rattle_axum")
+bazel_dep(name = "rattle_framework_axum")
 local_path_override(
-    module_name = "rattle_axum",
+    module_name = "rattle_framework_axum",
     path = "../rattle-axum",
 )
 ```
