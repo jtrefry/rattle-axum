@@ -20,7 +20,7 @@ pub struct Call {
     request: Request,
     id: String,
     captures: Vec<String>,
-    /// Nobody may learn which routes there are.
+    /// Whether to answer `401` for paths that do not exist.
     hidden: bool,
     /// Headers for every response that lacks them.
     always: Vec<(&'static str, &'static str)>,
@@ -104,11 +104,12 @@ impl Call {
         self
     }
 
-    /// The address of whoever opened the connection. Behind a proxy, that is
-    /// the proxy. `None` if there is no connection, as in a test.
+    /// The address that the connection comes from. If your app is behind a
+    /// proxy, this is the proxy's address. In a test there is no connection,
+    /// and it is `None`.
     ///
-    /// A header such as `X-Real-IP` is only as good as whoever wrote it, so
-    /// believe one only if this is your own proxy.
+    /// Anyone can send a header such as `X-Real-IP` with a false address.
+    /// Believe it only if this function returns the address of your own proxy.
     pub fn peer(&self) -> Option<IpAddr> {
         self.peer
     }
@@ -128,14 +129,15 @@ impl Call {
         &self.captures
     }
 
-    /// Answer `401`, and not `404` or `405`, when no route fits. So a stranger
-    /// cannot find out which routes there are.
+    /// Answer `401` instead of `404` or `405` when no route matches, so that
+    /// a stranger cannot find out which routes exist.
     pub fn hide_routes(&mut self) {
         self.hidden = true;
     }
 
-    /// Give the response this header, unless it has its own `name` by then.
-    /// The first value asked for wins. It reaches bodies sent in parts too.
+    /// Add this header to the response, unless the handler sets a header with
+    /// the same name. If this is called twice for one name, the first value is
+    /// used. It also works for responses that are sent in parts.
     pub fn always(&mut self, name: &'static str, value: &'static str) {
         if !self.always.iter().any(|(other, _)| other.eq_ignore_ascii_case(name)) {
             self.always.push((name, value));
