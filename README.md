@@ -15,13 +15,27 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
 </p>
 
-An HTTP server library for people and AI agents who want the compiler to catch what a review might miss. A route that nobody guards, a route that can never run, and a handler that could panic each [stop the build](#what-the-build-refuses).
+<p align="center">
+  <a href="#the-design">The design</a> · <a href="#an-example">Example</a> · <a href="#what-is-included">What is included</a> · <a href="#add-it-to-your-app">Add it to your app</a> · <a href="https://github.com/jtrefry/rattle-framework">All libraries</a>
+</p>
 
-**Building something?** Start one level up, where more is done for you: [rattle-web](https://github.com/jtrefry/rattle-web) for websites and web apps, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. Use this library directly for a server or a framework of your own.
+## The design
 
-The names follow the Rust [`axum`](https://docs.rs/axum) crate where the two do the same thing. Routes differ: they are one table that the compiler checks. This is an independent project, not affiliated with Anthropic, or with the makers of `axum`. Rattle is a research preview that Anthropic says not to use in production, and that goes for this library too.
+You write one function for each route, and one table that lists all the routes. The arguments of a function say what it needs: a value from the path, JSON from the body, or the person who is calling. The server reads those from the request, checks them, and then calls your function.
 
-## An app
+The names follow Rust's popular [`axum`](https://docs.rs/axum) library, so they look familiar to many people and AI agents. The main difference is the table of routes, which the compiler checks here.
+
+**Building an app?** Start with a framework: [rattle-web](https://github.com/jtrefry/rattle-web) for websites, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. This library is one of the parts they are built from, and you can also use it on its own.
+
+## Why it is built this way
+
+Web servers have a few kinds of mistakes that are easy to make and hard to see in a review: a route that never checks who is calling, a route that can never run, and a request that crashes the server. Here all three stop the build, so they cannot reach your users.
+
+The library has two parts, `axum` and `axum-core`. Apps use `axum`, which includes the server. Add-ons such as [rattle-session](https://github.com/jtrefry/rattle-session) use only `axum-core`, so you can add them and test them without a server.
+
+## An example
+
+This app has a health check that anyone can call, and a route that changes a task for the person who is signed in. The code that stores the tasks is left out.
 
 ```rust
 #![dialect(Rust)]
@@ -64,70 +78,56 @@ fn main() -> ExitCode {
 }
 ```
 
-`State<App>` needs `App: Clone`, so keep shared data in an `Arc`.
+Two things to know when you write your own:
 
-## What the build refuses
+- Each request gets a copy of the app's state, so `App` must implement `Clone`. Put anything large or shared in an `Arc`.
+- `SignedIn` is from [rattle-session](https://github.com/jtrefry/rattle-session). For an API with keys, use `ApiKey` from [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api).
 
-- **A route that nobody guards.** Unless a route says `public`, its handler's first argument must be a `Caller`, an extractor that signs the caller in. `SignedIn` from [`rattle-web`](https://github.com/jtrefry/rattle-web) is one. To write your own, implement `FromRequest` and `Caller`. The error says that the arguments don't implement `StartsWithCaller`.
-- **A route that can never run**, since an earlier one takes all its requests. The error names `an_earlier_route_takes_its_requests`.
-- **A handler that takes more from the path than the route captures**, such as a `Path` of two values on `/notes/{id}`. The error names `the_path_captures_too_little_for_its_handler`.
-- **A handler that could crash the server.** `#![never_panics]` at the top of the app covers every function in it, and this library is proved the same way. An index that may be out of range, a sum that may overflow, or an `unwrap` stops the build at its line. Write `get`, `saturating_add`, or `?`. Copy `proofs/Lib.antt` from this repo into the app, which lets the compiler prove ordinary code by itself.
+## What is included
 
-`refused/` has a small app for each, and `refused/check.sh` checks that the build refuses them.
+### What a handler can take
 
-## What needs no code
+A handler can have up to six arguments. The server fills them in, in order. If one of them fails, the caller gets an error and your function does not run.
 
-- A request that can change something, from a page on another site, gets `403`.
-- Every error is JSON: `{"error":"not found"}`.
-- Header and body sizes, the time to send a request, and the number of connections are capped. `ServeConfig` changes the caps.
-- Each request has an ID, in the `x-request-id` header and in the log.
-- `run` stops cleanly on `SIGINT` or `SIGTERM`: it finishes the requests it has. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`.
-- `axum::api::<App>()` lists the routes and their types, for a document or a client made from them. Nothing lists the routes a second time. `rattle-tiny-api` has OpenAPI, and `rattle-typescript` a client.
-
-## Handlers
-
-A handler is a function of up to six extractors. They run in order, and the first that fails answers.
-
-| Take | To get |
+| Argument | What it is |
 |---|---|
-| `State<App>` | A clone of the app's state |
-| `Path<T>` | What the path's `{names}` hold: a string, a number, or a tuple of up to three. Values arrive decoded. One that does not fit, or that hides a `/` or `..`, gets `404`. |
-| `Query<T>`, `Form<T>` | A struct that derives `FromForm`, with fields that are text, numbers, `bool`, `Option`, or `Vec<String>`. `422` names a field that is missing or does not fit |
-| `Json<T>` | A type that derives `FromJson` and `Schema`. `415` without `Content-Type: application/json`, `400` for text that is not JSON, `422` with the failing path, such as `$.done: expected a bool` |
+| `State<App>` | Your app's state |
+| `Path<T>` | The values in the path, such as `{id}`: a string, a number, or up to three of them. If a value does not fit, the answer is `404` |
+| `Query<T>`, `Form<T>` | The query or a submitted form, as a struct that derives `FromForm`. If a field is wrong, the answer is `422` and names the field |
+| `Json<T>` | A JSON body, as a type that derives `FromJson` and `Schema`. The answer is `415` if the request is not marked as JSON, `400` if it is not valid JSON, and `422` with the position, such as `$.done: expected a bool`, if it does not match the type |
 | `Cookies`, `HeaderMap`, `Method`, `Uri` | Those parts of the request |
-| `Stream` | A body sent in parts |
+| `Stream` | A way to send the response in parts |
 
-It returns text, `Json<T>`, a status, `(status, reply)`, a `Response`, or a `Result` of one with an `HttpError`, such as `HttpError::conflict("a title is needed")`. `with(reply).header(name, value).cookie(cookie)` adds to a reply.
+### What a handler can return
 
-### Bodies in parts
+Text, `Json<T>`, a status, `(status, reply)`, a `Response`, or a `Result` with an `HttpError`, such as `HttpError::conflict("a title is needed")`. To add headers or cookies, use `with(reply).header(name, value).cookie(cookie)`.
 
-```rust
-fn report(State(app): State<App>, stream: Stream) -> Result<Answered, HttpError> {
-    let mut parts = stream.start(Response::new(StatusCode::OK, Vec::new()))?;
-    for row in app.rows() {
-        parts.send(row.as_bytes())?;
-    }
-    parts.finish()
-}
-```
+### What the server does for you
 
-The connection closes after. If the handler stops early, the body is left unfinished, so the caller cannot mistake it for a whole one.
+- **Blocks requests from other websites** that try to change something. They get `403`.
+- **Limits** the size of requests, the time to send one, and the number of connections. You can change the limits with `ServeConfig`.
+- **Sends errors as JSON,** such as `{"error":"not found"}`.
+- **Gives each request an ID,** in the log and in the `x-request-id` header.
+- **Shuts down cleanly.** On `SIGINT` or `SIGTERM` it finishes the requests that are running. If your program has threads of its own, call `Stop::on_signals` first in `main`, and then `run_until`.
 
-### Live messages
+## Mistakes that stop the build
 
-[rattle-websocket](https://github.com/jtrefry/rattle-websocket) adds `WebSocketUpgrade`, an extractor for messages of your own types. Without it, an app carries nothing for WebSockets.
+| Mistake | What the error mentions |
+|---|---|
+| A route does not check who is calling. Make a `Caller`, such as `SignedIn`, the first argument, or mark the route `public` | `StartsWithCaller` |
+| A route can never run, because an earlier one matches all its requests | `an_earlier_route_takes_its_requests` |
+| A handler expects more values than the path has, such as two for `/notes/{id}` | `the_path_captures_too_little_for_its_handler` |
+| Code could panic, for example because an index may be out of range | The line that could panic |
 
-## Call another API
+For the last one, your app needs `#![never_panics]` at the top, and a copy of `proofs/Lib.antt` from this repo. The folder `refused/` has a small app for each mistake, and `refused/check.sh` checks that none of them builds.
 
-`Remote::new(url, key)` is a client for another JSON API. `api.get::<Note>("/notes/7")?` gives a checked value, or an `HttpError` that is ready to return: a refusal keeps its own words, and an API that is down is a `503`. It speaks plain HTTP, so call only this machine or a private network.
+## Use these instead of the standard library
 
-## In place of the standard library
-
-These standard items may panic, so an app with `#![never_panics]` cannot use them:
+An app that is proven never to panic cannot use the parts of Rattle's standard library that may panic. Use these instead:
 
 | Instead of | Use |
 |---|---|
-| `Mutex` | `axum::Mutex`, whose `lock()` returns the guard itself |
+| `Mutex` | `axum::Mutex`. Its `lock()` cannot fail |
 | `Condvar`, `mpsc::channel` | `axum::Watched` |
 | `thread::spawn` | `axum::spawn` |
 | `env::args` | `axum::argument(1)` |
@@ -137,7 +137,9 @@ These standard items may panic, so an app with `#![never_panics]` cannot use the
 | `HashMap`, `BTreeMap` | `axum::Dict` |
 | Reading `/dev/urandom` | `axum::random_bytes::<32>()` |
 
-## Checks before every call
+## Run a check before every request
+
+Put functions in a list in front of your routes. They run in order, and the first one that returns a response ends the request.
 
 ```rust
 routes! { App, [axum::refuse_cross_site, refuse_banned] {
@@ -150,57 +152,57 @@ fn refuse_banned(app: &App, call: &mut Call) -> Option<Response> {
 }
 ```
 
-The checks run in order, and the first refusal is the answer. A check can also call `call.hide_routes()` to give strangers `401` for a route that does not exist, or `call.always(name, value)` to add a header to every response. `call.peer()` is the address of whoever opened the connection, which is your proxy if you have one. Without a list, `refuse_cross_site` runs alone. Keep it in a list of your own, or another site's page can change things for a visitor who is signed in with a cookie.
+**Keep `refuse_cross_site` in your list.** It is what blocks other websites, and it runs on its own only if you do not give a list.
 
-## Tests
+A check can also call:
 
-`axum::call(&app, &request)` answers a request without a network.
+- `call.peer()` to get the address of the connection. If you have a proxy, this is the proxy's address
+- `call.always(name, value)` to add a header to every response
+- `call.hide_routes()` to answer `401` for every path that is not public, so that a stranger cannot find out which routes exist
 
-## For a library that adds something
+## Send a response in parts
 
-Build it on `axum-core`, in `core/`, and not on `axum`. It has the extractors, `Caller`, `Call`, responses, and the list of routes, and nothing about running a server, so an add-on brings none of that along. Depend on `@rattle_axum//core:axum_core`. An app needs only `axum`, which has the same names.
+Use `Stream` for a large response, so that you do not have to build all of it in memory first.
 
-An extractor that holds a `Path` sets `CAPTURES` to that one's number, so the build can still check the route.
-
-## For a framework
-
-Wrap `routes!` in a macro of your own that puts your checks first, as [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) do. A kind of caller, such as whoever has a key, is a type that implements `Caller` and `FromRequest`.
-
-## See it in a live game
-
-[![A hiker on a forest path at a coiled golden rattlesnake, with a red ring that shows how far it can bite.](https://raw.githubusercontent.com/jtrefry/rattle-trail/main/docs/images/trail.jpg)](https://rattletrail.com)
-
-**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. Its pages, its records API, and its live world all run on this library. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
-
-## Clone
-
-Develop on x86-64 Linux. Sibling clones under one parent folder are the local Bazel layout:
-
-```
-git clone https://github.com/anthropics/rattle.git
-git clone https://github.com/jtrefry/rattle-base.git
-git clone https://github.com/jtrefry/rattle-http.git
-git clone https://github.com/jtrefry/rattle-json.git
-git clone https://github.com/jtrefry/rattle-axum.git
-git clone https://github.com/jtrefry/rattle-tiny-api.git
+```rust
+fn report(State(app): State<App>, stream: Stream) -> Result<Answered, HttpError> {
+    let mut parts = stream.start(Response::new(StatusCode::OK, Vec::new()))?;
+    for row in app.rows() {
+        parts.send(row.as_bytes())?;
+    }
+    parts.finish()
+}
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_base` at `../rattle-base`, `rattle_http` at `../rattle-http`, and `rattle_json` at `../rattle-json`.
+If the handler stops in the middle, the connection closes and the browser can tell that the response is incomplete.
 
-## Build and test
+## Call another API
 
+`Remote::new(url, key)` calls another JSON API. For example, `api.get::<Note>("/notes/7")?` returns a `Note`, or an `HttpError` that your handler can return as it is. It works only with `http://` addresses, so use it for a server on the same machine or on a private network.
+
+## Test your app
+
+`axum::call(&app, &request)` runs a request through your app and returns the response. It does not need a network.
+
+## Write an add-on or a framework
+
+- **An add-on** should depend on `@rattle_axum//core:axum_core`, not on `axum`. It has the same names, without the server.
+- **Your own kind of caller** is a type that implements `Caller` and `FromRequest`.
+- **An argument type that contains a `Path`** should set `CAPTURES` to the same number as that `Path`. The compiler needs it to check the routes.
+- **A framework** can wrap `routes!` in its own macro, to add its checks in front. [rattle-web](https://github.com/jtrefry/rattle-web) and [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) both do.
+- `axum::api::<App>()` returns the list of routes with their types. [rattle-typescript](https://github.com/jtrefry/rattle-typescript) uses it to write a client.
+
+## Add it to your app
+
+If you created your app with [rattle-framework](https://github.com/jtrefry/rattle-framework/blob/main/docs/start.md), run this in the app's folder:
+
+```sh
+python3 libs/rattle-framework/scripts/app.py add axum
 ```
-bazel test //...
-refused/check.sh
-```
 
-A faster unproved build of the library:
+It also adds any other libraries that this one needs.
 
-```
-bazel build //:axum_unproved
-```
-
-## Use from another Bazel module
+If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_axum//:axum` to the `deps` in `BUILD.bazel`:
 
 ```
 bazel_dep(name = "rattle_axum")
@@ -210,16 +212,27 @@ local_path_override(
 )
 ```
 
-Then depend on `@rattle_axum//:axum`.
+Rattle does not have a package registry yet, so your app has to list the folder of every library it uses. Add entries for `rattle-base`, `rattle-http` and `rattle-json` in the same way.
 
-## Publishing
+## See it in a real game
 
-Rattle has no official crate registry. Publish this library by tagging a GitHub release, such as `v0.1.0`. Consumers depend on that git revision with Bazel. Local builds use the sibling clone.
+[![A hiker on a forest path at a coiled golden rattlesnake, with a red ring that shows how far it can bite.](https://raw.githubusercontent.com/jtrefry/rattle-trail/main/docs/images/trail.jpg)](https://rattletrail.com)
+
+**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. Its pages, its records API, and its live world all run on this library. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
+
+## Before you use it in production
+
+- **Rattle is a research preview.** Anthropic says that it has not been security audited and should not be used in production. The same is true of this library.
+- **Know what the proof covers.** The compiler proves that this library is memory safe and can never panic. It does not prove that the library does the right thing. We use tests for that. [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) explains what the proofs assume.
+- **Running out of memory** still stops the program.
+- **There is no TLS.** Put a proxy such as Caddy in front of your server to get HTTPS.
 
 ## More
 
-This library is one of many small ones, each with one job, so that an app carries only what it uses. [rattle-framework](https://github.com/jtrefry/rattle-framework) has the goals, [every library](https://github.com/jtrefry/rattle-framework/blob/main/docs/dependencies.md) and how they fit together, and [what you can use today](https://github.com/jtrefry/rattle-framework/blob/main/docs/features.md). To work on this library, start with [AGENTS.md](AGENTS.md). The [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md) and [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md) are shared by the whole family.
+This is one of the small libraries that make up [rattle-framework](https://github.com/jtrefry/rattle-framework). Its documentation explains [the goals](https://github.com/jtrefry/rattle-framework/blob/main/docs/goals.md), [how the libraries fit together](https://github.com/jtrefry/rattle-framework/blob/main/docs/dependencies.md), and [every feature you can use today](https://github.com/jtrefry/rattle-framework/blob/main/docs/features.md).
 
-## License
+To work on this library, start with [AGENTS.md](AGENTS.md). Run the tests with `bazel test //...` and `refused/check.sh` on x86-64 Linux.
 
-MIT License. See [LICENSE](LICENSE).
+The snake at the top is Emberheart, one of the rare ones to be found in [Rattle Trail](https://github.com/jtrefry/rattle-trail).
+
+MIT License. See [LICENSE](LICENSE). An independent project, not affiliated with Anthropic.
