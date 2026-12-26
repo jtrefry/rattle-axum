@@ -31,6 +31,13 @@ jobs:
 
       # Libraries are pinned to commits on their main branches. Move them all
       # together with ../rattle-tiny-api/scripts/pins.py update.
+      - name: Check out rattle-base
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: jtrefry/rattle-base
+          ref: 0000000000000000000000000000000000000000
+          path: rattle-base
+
       - name: Check out rattle-http
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -83,7 +90,7 @@ jobs:
       - name: Lay out sibling clones
         run: |
           mv rattle-src ../rattle
-          for lib in http json crypto gzip; do mv "rattle-$lib" ../; done
+          for lib in base http json crypto gzip; do mv "rattle-$lib" ../; done
 
       - name: Test
         run: bazel test //... --test_output=errors

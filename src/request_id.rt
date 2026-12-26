@@ -2,9 +2,8 @@
 
 //! Request IDs for logs and response headers.
 
-use http::{unix_time, Request};
-
-use crate::random::random_bytes;
+use base::{hex, random_bytes, unix_time};
+use http::Request;
 
 /// Header that carries the request ID.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -26,10 +25,10 @@ pub fn valid_request_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_graphic() && byte != b'"')
 }
 
-/// Mint a request ID from `/dev/urandom`, or from the time.
+/// Mint a request ID from random bytes, or from the time.
 pub fn new_request_id() -> String {
     match random_bytes::<8>() {
-        Ok(bytes) => hex(&bytes),
+        Ok(bytes) => hex::encode(&bytes),
         Err(_) => fallback_id(),
     }
 }
@@ -37,14 +36,6 @@ pub fn new_request_id() -> String {
 fn fallback_id() -> String {
     let nanos = unix_time().as_nanos();
     format!("{nanos:x}")
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 #[cfg(test)]

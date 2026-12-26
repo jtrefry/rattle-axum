@@ -4,11 +4,11 @@
 
 use std::time::Duration;
 
+use base::log;
 use http::{Client, HeaderMap, Limits, Method, StatusCode};
 use json::{FromJson, ToJson, Value};
 
 use crate::error::HttpError;
-use crate::http::log;
 use crate::response::shown;
 
 /// A client for an API that takes and answers JSON, such as one made with

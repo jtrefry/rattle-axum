@@ -11,7 +11,7 @@ use std::signal::{Signal, Signals};
 use crate::response::shown;
 use crate::serve::{serve_until, ServeConfig, Stopping};
 use crate::service::{api, Service};
-use http::{log, spawn};
+use base::{log, spawn};
 
 /// Hears `SIGINT` and `SIGTERM`, so the server can stop cleanly.
 pub struct Stop {
