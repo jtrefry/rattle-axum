@@ -20,8 +20,6 @@ pub struct Call {
     request: Request,
     id: String,
     captures: Vec<String>,
-    /// No route but a public one may answer.
-    locked: bool,
     /// Nobody may learn which routes there are.
     hidden: bool,
     /// Headers for every response that lacks them.
@@ -93,7 +91,6 @@ impl Call {
             request,
             id,
             captures: Vec::new(),
-            locked: false,
             hidden: false,
             always: Vec::new(),
             peer: line.peer,
@@ -131,11 +128,6 @@ impl Call {
         &self.captures
     }
 
-    /// Let only public routes answer. The rest say `401`.
-    pub fn lock(&mut self) {
-        self.locked = true;
-    }
-
     /// Answer `401`, and not `404` or `405`, when no route fits. So a stranger
     /// cannot find out which routes there are.
     pub fn hide_routes(&mut self) {
@@ -164,11 +156,6 @@ impl Call {
         Some(line)
     }
 
-    /// Whether only public routes may answer.
-    pub fn is_locked(&self) -> bool {
-        self.locked
-    }
-
     /// Whether the path fits `pattern`, for `axum::routes!`.
     pub fn fits(&self, pattern: &str) -> bool {
         path::fits(pattern, self.request.uri().path())
@@ -190,7 +177,7 @@ impl Call {
 
     /// The answer when no route fits, for `axum::routes!`.
     pub fn missing(&self, path_fits: bool) -> Response {
-        if self.locked || self.hidden {
+        if self.hidden {
             return unauthorized();
         }
         if path_fits {

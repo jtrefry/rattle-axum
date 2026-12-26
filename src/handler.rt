@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use http::Response;
 use json::Types;
 
-use axum_core::{unauthorized, Api, Call, Caller, FromRequest, IntoResponse, Operation};
+use axum_core::{Api, Call, Caller, FromRequest, IntoResponse, Operation};
 
 /// A function whose arguments are all extractors ([`FromRequest`]), up to six
 /// of them:
@@ -101,11 +101,6 @@ impl<'a, H, T> Found<'a, H, T> {
     pub fn public(self) -> Ready<'a, H, T> {
         Ready { handler: self.handler, public: true, arguments: PhantomData }
     }
-
-    /// The service's key opens it.
-    pub fn keyed(self) -> Ready<'a, H, T> {
-        Ready { handler: self.handler, public: false, arguments: PhantomData }
-    }
 }
 
 impl<'a, H, T: StartsWithCaller> Found<'a, H, T> {
@@ -128,9 +123,6 @@ impl<'a, H, T> Ready<'a, H, T> {
     where
         H: Handler<S, T>,
     {
-        if call.is_locked() && !self.public {
-            return unauthorized();
-        }
         call.capture(path);
         self.handler.run(call, state)
     }

@@ -7,17 +7,13 @@ rattle_library(
     # `routes!` checks its table in the compiler.
     const_eval = True,
     # A test that fails has to panic. The library itself may not.
-    unproved_tests = [
-        "tests",
-        "bearer-tests",
-    ],
+    unproved_tests = ["tests"],
     deps = [
         "//core:axum_core",
         "@rattle//library/std",
         "@rattle_base//:base",
         "@rattle_http//:http",
         "@rattle_json//:json",
-        "@rattle_crypto//:crypto",
     ],
 )
 
@@ -40,6 +36,5 @@ rattle_library(
         "@rattle_base//:base",
         "@rattle_http//:http",
         "@rattle_json//:json",
-        "@rattle_crypto//:crypto",
     ],
 )

@@ -75,20 +75,9 @@ pub fn call<A: Service>(app: &A, request: &Request) -> Response {
 #[macro_export]
 macro_rules! routes {
     ($state:ty { $($routes:tt)* }) => {
-        $crate::service! { $state, signed_in, [$crate::refuse_cross_site], { $($routes)* } }
+        $crate::routes! { $state, [$crate::refuse_cross_site] { $($routes)* } }
     };
-    ($state:ty, [$($before:path),* $(,)?] { $($routes:tt)* }) => {
-        $crate::service! { $state, signed_in, [$($before),*], { $($routes)* } }
-    };
-}
-
-/// [`routes!`](crate::routes) for a framework: with who may call a route that
-/// is not public (`signed_in` or `keyed`), and what runs before every call. Each
-/// can refuse, [`Call::lock`](crate::Call::lock) all but the public routes, or
-/// give every response a header with [`Call::always`](crate::Call::always).
-#[macro_export]
-macro_rules! service {
-    ($state:ty, $rule:ident, [$($before:path),* $(,)?], {
+    ($state:ty, [$($before:path),* $(,)?] {
         $($(#[doc = $doc:literal])* $method:ident $path:literal $($access:ident)? => $handler:path),* $(,)?
     }) => {
         impl $crate::Service for $state {
@@ -103,9 +92,8 @@ macro_rules! service {
             }
 
             fn describe(api: &mut $crate::Api) {
-                api.keyed = $crate::is_keyed!($rule);
                 $(
-                    $crate::who!($rule $($access)?; $crate::found::<$state, _, _>(&$handler))
+                    $crate::who!($($access)?; $crate::found::<$state, _, _>(&$handler))
                         .describe::<$state>(api, $crate::method!($method), $path, &[$($doc),*]);
                 )*
             }
@@ -122,7 +110,7 @@ macro_rules! service {
                     if call.fits($path) {
                         path_fits = true;
                         if call.asks($crate::method!($method)) {
-                            return $crate::who!($rule $($access)?; $crate::found::<$state, _, _>(&$handler))
+                            return $crate::who!($($access)?; $crate::found::<$state, _, _>(&$handler))
                                 .answer::<$state>(call, self, $path);
                         }
                     }
@@ -137,18 +125,15 @@ macro_rules! service {
             $($crate::the_path_captures_too_little_for_its_handler::<$state, _, _>(&$handler, $path);)*
         };
     };
-    ($state:ty, $rule:ident, $before:path, { $($routes:tt)* }) => {
-        $crate::service! { $state, $rule, [$before], { $($routes)* } }
-    };
 }
 
-/// Finds the route for a call. [`service!`](crate::service) writes the impl.
+/// Finds the route for a call. [`routes!`](crate::routes) writes the impl.
 pub trait Routes {
     /// Answer `call` from the route that fits it.
     fn route(&self, call: &mut Call) -> Response;
 }
 
-/// A method's name, for [`service!`](crate::service).
+/// A method's name, for [`routes!`](crate::routes).
 #[macro_export]
 macro_rules! method {
     (GET) => { "GET" };
@@ -159,17 +144,10 @@ macro_rules! method {
     ($other:ident) => { compile_error!("a route starts with GET, POST, PUT, PATCH, or DELETE") };
 }
 
-/// Who may call a route, for [`service!`](crate::service).
+/// Who may call a route, for [`routes!`](crate::routes).
 #[macro_export]
 macro_rules! who {
-    ($rule:ident public; $found:expr) => { $found.public() };
-    ($rule:ident; $found:expr) => { $found.$rule() };
-    ($rule:ident $other:ident; $found:expr) => { compile_error!("after a route's path, write `public` or nothing") };
-}
-
-/// Whether a rule needs a key, for [`service!`](crate::service).
-#[macro_export]
-macro_rules! is_keyed {
-    (keyed) => { true };
-    (signed_in) => { false };
+    (public; $found:expr) => { $found.public() };
+    (; $found:expr) => { $found.signed_in() };
+    ($other:ident; $found:expr) => { compile_error!("after a route's path, write `public` or nothing") };
 }
