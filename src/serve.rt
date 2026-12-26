@@ -182,7 +182,7 @@ fn reject_busy(stream: TcpStream, timeout: Duration) {
 
 /// Answer every request on `connection`, for [`routes!`](crate::routes).
 pub fn converse<A: Service>(service: &A, connection: Connection) {
-    // A connection that fails has nobody left to tell.
+    // If the connection fails, there is no way to send an error.
     let _ = answer_all(service, connection);
 }
 

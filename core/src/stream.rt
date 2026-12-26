@@ -83,7 +83,7 @@ impl Parts {
     }
 }
 
-/// Nobody sees this one: the connection has closed.
+/// The caller does not receive this error, because the connection has closed.
 fn gone() -> HttpError {
     HttpError::unavailable("the caller has gone")
 }
