@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, WebSockets, and a server. Unguarded routes do not compile. The picture is of Emberheart, a dark rattlesnake by a campfire.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, handlers, and a server. Unguarded routes do not compile. The picture is of Emberheart, a dark rattlesnake by a campfire.">
 </p>
 
 <h1 align="center">rattle-axum</h1>
 
 <p align="center">
-  <b>Axum-style routes, extractors, and WebSockets for <a href="https://github.com/anthropics/rattle">Rattle</a>, where mistakes in the routes do not compile.</b>
+  <b>Axum-style routes and extractors for <a href="https://github.com/anthropics/rattle">Rattle</a>, where mistakes in the routes do not compile.</b>
 </p>
 
 <p align="center">
@@ -77,7 +77,7 @@ fn main() -> ExitCode {
 
 ## What needs no code
 
-- A request that can change something, from a page on another site, gets `403`. A WebSocket from another site does too.
+- A request that can change something, from a page on another site, gets `403`.
 - Every error is JSON: `{"error":"not found"}`.
 - Header and body sizes, the time to send a request, and the number of connections are capped. `ServeConfig` changes the caps.
 - Each request has an ID, in the `x-request-id` header and in the log.
@@ -96,7 +96,6 @@ A handler is a function of up to six extractors. They run in order, and the firs
 | `Json<T>` | A type that derives `FromJson` and `Schema`. `415` without `Content-Type: application/json`, `400` for text that is not JSON, `422` with the failing path, such as `$.done: expected a bool` |
 | `Cookies`, `HeaderMap`, `Method`, `Uri` | Those parts of the request |
 | `Stream` | A body sent in parts |
-| `WebSocketUpgrade<Takes, Sends>` | A WebSocket |
 
 It returns text, `Json<T>`, a status, `(status, reply)`, a `Response`, or a `Result` of one with an `HttpError`, such as `HttpError::conflict("a title is needed")`. `with(reply).header(name, value).cookie(cookie)` adds to a reply.
 
@@ -114,30 +113,9 @@ fn report(State(app): State<App>, stream: Stream) -> Result<Answered, HttpError>
 
 The connection closes after. If the handler stops early, the body is left unfinished, so the caller cannot mistake it for a whole one.
 
-### WebSockets
+### Live messages
 
-```rust
-fn live(SignedIn(me): SignedIn, State(app): State<App>, upgrade: WebSocketUpgrade<Move, View>) -> Result<Answered, HttpError> {
-    if !app.has_room() {
-        return Err(HttpError::unavailable("the game is full"));
-    }
-    let mut socket = upgrade.accept()?;
-    app.join(&me, socket.sender());
-    while let Some(wanted) = socket.receive() {
-        app.play(&me, wanted);
-    }
-    Ok(Answered)
-}
-```
-
-- The handler may refuse until it calls `accept`. A plain request gets `426`.
-- `socket.sender()` can be cloned and used from any thread.
-- `receive` and `send_json` use the types that the route is documented with. `recv` and `send` use text and bytes.
-- A message over 64 KiB closes the socket. `max_message_size` changes that.
-- A peer may send 50 frames a second on average, with bursts of 100. `rate_limit` changes that.
-- `upgrade.compress()` before `accept` compresses messages, for every browser and any client that offers `permessage-deflate`. Each message is compressed with help from the ones before it, so live updates that repeat most of the last one shrink to a few percent. It is off until you ask, because sizes can leak: leave it off when one socket carries a secret along with text that a stranger chose. It takes about 450 KB for each socket.
-- A socket that sends nothing for `ServeConfig::websocket_idle` (60 seconds by default) is closed, so clients should send a heartbeat more often than that.
-- Each open socket holds a thread and counts toward `max_connections`. Stopping the server does not wait for open sockets.
+[rattle-websocket](https://github.com/jtrefry/rattle-websocket) adds `WebSocketUpgrade`, an extractor for messages of your own types. Without it, an app carries nothing for WebSockets.
 
 ## Call another API
 
@@ -192,7 +170,7 @@ An extractor that holds a `Path` sets `CAPTURES` to that one's number, so the bu
 
 [![A hiker on a forest path at a coiled golden rattlesnake, with a red ring that shows how far it can bite.](https://raw.githubusercontent.com/jtrefry/rattle-trail/main/docs/images/trail.jpg)](https://rattletrail.com)
 
-**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. Its pages, its records API, and its live WebSocket world all run on this library. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
+**[Play Rattle Trail now](https://rattletrail.com)**, free in your browser. It is a multiplayer 3D game, and the showcase for the whole family. Its pages, its records API, and its live world all run on this library. The [game's code](https://github.com/jtrefry/rattle-trail) is open too.
 
 ## Clone
 
@@ -204,12 +182,11 @@ git clone https://github.com/jtrefry/rattle-base.git
 git clone https://github.com/jtrefry/rattle-http.git
 git clone https://github.com/jtrefry/rattle-json.git
 git clone https://github.com/jtrefry/rattle-crypto.git
-git clone https://github.com/jtrefry/rattle-gzip.git
 git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_base` at `../rattle-base`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, `rattle_crypto` at `../rattle-crypto`, and `rattle_gzip` at `../rattle-gzip`.
+`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_base` at `../rattle-base`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, and `rattle_crypto` at `../rattle-crypto`.
 
 ## Build and test
 

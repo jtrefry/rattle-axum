@@ -10,7 +10,6 @@ rattle_library(
     unproved_tests = [
         "tests",
         "bearer-tests",
-        "ws-tests",
     ],
     deps = [
         "//core:axum_core",
@@ -19,7 +18,6 @@ rattle_library(
         "@rattle_http//:http",
         "@rattle_json//:json",
         "@rattle_crypto//:crypto",
-        "@rattle_gzip//:gzip",
     ],
 )
 
@@ -43,6 +41,5 @@ rattle_library(
         "@rattle_http//:http",
         "@rattle_json//:json",
         "@rattle_crypto//:crypto",
-        "@rattle_gzip//:gzip",
     ],
 )
