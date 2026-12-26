@@ -13,7 +13,7 @@
 - Return `Result` from IO and handlers. Map errors to HTTP responses.
 - Bound header and body reads.
 - Write unit tests and integration tests. A change is done when `bazel test //...` and `refused/check.sh` pass.
-- Point the README at [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api).
+- Point the README at [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api).
 - Local Bazel builds use sibling clones under the parent folder. Publish with a git tag.
 - A handler is a plain function of extractors that returns `Result<Json<T>, HttpError>`. Do not add wrappers or build JSON text by hand.
 - Every new extractor or response type says what it takes or answers in `describe`.

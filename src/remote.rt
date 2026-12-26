@@ -10,7 +10,7 @@ use http::{Client, HeaderMap, Limits, Method, StatusCode};
 use json::{FromJson, ToJson, Value};
 
 /// A client for an API that takes and answers JSON, such as one made with
-/// `rattle-tiny-api`:
+/// `rattle-framework-api`:
 ///
 /// ```rust
 /// let notes = Remote::new("http://127.0.0.1:8080", &key);
