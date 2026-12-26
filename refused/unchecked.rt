@@ -1,4 +1,3 @@
-// Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
 //! Refused: `/notes/{id}` is not public, and nothing checks who asks.

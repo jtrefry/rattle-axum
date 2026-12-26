@@ -1,4 +1,3 @@
-# Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 
 # Small apps that must not build, and `good`, which must. `check.sh` tries them.

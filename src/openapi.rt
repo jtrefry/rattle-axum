@@ -1,4 +1,3 @@
-// Copyright 2026 James Trefry
 // SPDX-License-Identifier: MIT
 
 //! The OpenAPI 3.1 document of a service, made from its handlers' types.
