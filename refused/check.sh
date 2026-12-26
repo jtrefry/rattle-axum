@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Copyright 2026 James Trefry
 # SPDX-License-Identifier: MIT
 
 # Checks that the build refuses each bad app here, and for the right reason.

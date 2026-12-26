@@ -219,7 +219,7 @@ Rattle has no official crate registry. Publish this library by tagging a GitHub 
 
 ## More
 
-Goals, architecture, and coding patterns live in [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api): [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md), [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md), and the [library plan](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/plans/libraries.md).
+This library is one of many small ones, each with one job, so that an app carries only what it uses. [rattle-framework](https://github.com/jtrefry/rattle-framework) has the goals, [every library](https://github.com/jtrefry/rattle-framework/blob/main/docs/dependencies.md) and how they fit together, and [what you can use today](https://github.com/jtrefry/rattle-framework/blob/main/docs/features.md). To work on this library, start with [AGENTS.md](AGENTS.md). The [architecture](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/README.md) and [coding patterns](https://github.com/jtrefry/rattle-tiny-api/blob/main/docs/architecture/patterns.md) are shared by the whole family.
 
 ## License
 
