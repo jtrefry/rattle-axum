@@ -19,6 +19,7 @@ rattle_library(
     ],
     deps = [
         "@rattle//library/std",
+        "@rattle_base//:base",
         "@rattle_http//:http",
         "@rattle_json//:json",
         "@rattle_crypto//:crypto",
@@ -41,6 +42,7 @@ rattle_library(
     proved = False,
     deps = [
         "@rattle//library/std",
+        "@rattle_base//:base",
         "@rattle_http//:http",
         "@rattle_json//:json",
         "@rattle_crypto//:crypto",

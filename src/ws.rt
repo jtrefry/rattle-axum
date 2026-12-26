@@ -31,7 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use http::ws::{is_websocket_key, read_frame, websocket_accept, write_frame, Frame, OpCode};
-use http::{Buffered, Error, HeaderMap, Method, Moment, Mutex, Response, StatusCode, Version, Wire};
+use base::{Moment, Mutex};
+use http::{Buffered, Error, HeaderMap, Method, Response, StatusCode, Version, Wire};
 use json::{FromJson, Schema, ToJson, Types};
 
 use gzip::{Compression, Deflater};

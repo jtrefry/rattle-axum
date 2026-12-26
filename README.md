@@ -178,6 +178,7 @@ Develop on x86-64 Linux. Sibling clones under one parent folder are the local Ba
 
 ```
 git clone https://github.com/anthropics/rattle.git
+git clone https://github.com/jtrefry/rattle-base.git
 git clone https://github.com/jtrefry/rattle-http.git
 git clone https://github.com/jtrefry/rattle-json.git
 git clone https://github.com/jtrefry/rattle-crypto.git
@@ -186,7 +187,7 @@ git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, `rattle_crypto` at `../rattle-crypto`, and `rattle_gzip` at `../rattle-gzip`.
+`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_base` at `../rattle-base`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, `rattle_crypto` at `../rattle-crypto`, and `rattle_gzip` at `../rattle-gzip`.
 
 ## Build and test
 
