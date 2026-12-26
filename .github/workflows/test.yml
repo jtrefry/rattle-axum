@@ -35,21 +35,21 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-base
-          ref: ae5bb5415e8905266c575f3b66f91537bf9ea15e
+          ref: e65d9e65d1d93d3a8e458c35aae8d3388b6c9f63
           path: rattle-base
 
       - name: Check out rattle-http
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-http
-          ref: 697cc3aa5eae1fd780f3d58dd8844859f9defbb6
+          ref: 320dbf3c5b97d4c444aa5e3ed625ce5531d68ae9
           path: rattle-http
 
       - name: Check out rattle-json
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-json
-          ref: c9f77a5289b032571da08a2a102e9c2a78346ab0
+          ref: fa69812dd5798b9b9c6f1a8613dca3c03c64454d
           path: rattle-json
 
       - name: Install Bazelisk

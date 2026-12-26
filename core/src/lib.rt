@@ -23,6 +23,7 @@
 #![never_panics]
 
 mod api;
+mod body;
 mod call;
 mod caller;
 mod error;
@@ -37,6 +38,7 @@ mod response;
 mod stream;
 
 pub use api::Api;
+pub use body::Body;
 pub use base::{log, pause, print, random_bytes, spawn, unix_time, Moment, Mutex, MutexGuard, Watched};
 pub use call::{log_answer, unauthorized, Call, Counted, Line};
 pub use caller::Caller;

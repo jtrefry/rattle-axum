@@ -164,7 +164,7 @@ impl<S, T: FromJson + Schema> FromRequest<S> for Json<T> {
                 "expected Content-Type: application/json",
             ));
         }
-        let Json(value) = json_from_request(call.request())?;
+        let Json(value) = json_from_body(call.body()?)?;
         match json::from_value(&value) {
             Ok(typed) => Ok(Json(typed)),
             Err(error) => Err(error_response(StatusCode::UNPROCESSABLE_ENTITY, &shown(&error))),
@@ -209,9 +209,9 @@ fn is_json_content_type(value: Option<&str>) -> bool {
     media.eq_ignore_ascii_case("application/json")
 }
 
-/// Parse a JSON request body.
-pub fn json_from_request(request: &Request) -> Result<Json<Value>, Response> {
-    match json::from_slice(request.body()) {
+/// Parse a JSON body.
+fn json_from_body(body: &[u8]) -> Result<Json<Value>, Response> {
+    match json::from_slice(body) {
         Ok(value) => Ok(Json(value)),
         Err(_) => Err(error_response(StatusCode::BAD_REQUEST, "invalid JSON")),
     }

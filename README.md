@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, handlers, and a server. Unguarded routes do not compile. The picture is of Emberheart, a dark rattlesnake by a campfire.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, handlers, and a server. Every route checks its caller. The picture is of Emberheart, a dark rattlesnake by a campfire.">
 </p>
 
 <h1 align="center">rattle-axum</h1>
 
 <p align="center">
-  <b>Axum-style routes and extractors for <a href="https://github.com/anthropics/rattle">Rattle</a>, where mistakes in the routes do not compile.</b>
+  <b>A web server for <a href="https://github.com/anthropics/rattle">Rattle</a>, where the compiler finds mistakes in your routes.</b>
 </p>
 
 <p align="center">
@@ -188,6 +188,7 @@ If the handler stops in the middle, the connection closes and the browser can te
 
 - **An add-on** should depend on `@rattle_axum//core:axum_core`, not on `axum`. It has the same names, without the server.
 - **Your own kind of caller** is a type that implements `Caller` and `FromRequest`.
+- **An argument that reads a long body in parts** should call `Call::take_body`. A body that is longer than the server's limit is normally refused with `413`, but one that is read this way can have any length. Set a limit of your own.
 - **An argument type that contains a `Path`** should set `CAPTURES` to the same number as that `Path`. The compiler needs it to check the routes.
 - **A framework** can wrap `routes!` in its own macro, to add its checks in front. [rattle-web](https://github.com/jtrefry/rattle-web) and [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) both do.
 - `axum::api::<App>()` returns the list of routes with their types. [rattle-typescript](https://github.com/jtrefry/rattle-typescript) uses it to write a client.

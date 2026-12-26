@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use base::{log, Moment};
+use base::{log, Moment, Mutex};
 use http::{Buffered, HeaderMap, Method, Request, Response, StatusCode, Wire};
 
+use crate::body::Body;
 use crate::path;
 use crate::request_id::REQUEST_ID_HEADER;
 use crate::response::error_response;
@@ -26,11 +27,18 @@ pub struct Call {
     always: Vec<(&'static str, &'static str)>,
     peer: Option<IpAddr>,
     line: Option<Line>,
+    /// Where a [`Body`] leaves the connection.
+    home: Option<Arc<Mutex<Option<Line>>>>,
 }
 
 /// The connection a request came on, for an extractor that answers by itself.
 pub struct Line {
     pub reader: Buffered,
+    /// How much of the request's body is still to be read. Zero if the server
+    /// has read it all.
+    pub unread: usize,
+    /// The client waits for `100 Continue` before it sends that.
+    pub waiting: bool,
     /// Set once something has been written on it.
     pub used: Arc<AtomicBool>,
     /// Longest wait for the next frame of a WebSocket.
@@ -72,6 +80,8 @@ impl Call {
     pub fn over(request: Request, wire: Wire) -> Call {
         let line = Line {
             reader: Buffered::new(wire),
+            unread: 0,
+            waiting: false,
             used: Arc::new(AtomicBool::new(false)),
             idle: Duration::from_secs(1),
             about: String::from("test"),
@@ -95,6 +105,7 @@ impl Call {
             always: Vec::new(),
             peer: line.peer,
             line: Some(line),
+            home: None,
         }
     }
 
@@ -117,6 +128,24 @@ impl Call {
     /// The request.
     pub fn request(&self) -> &Request {
         &self.request
+    }
+
+    /// Its body. A body that is longer than the server reads by itself
+    /// answers `413`, and [`Call::request`] shows an empty one.
+    pub fn body(&self) -> Result<&[u8], Response> {
+        if self.line.as_ref().is_some_and(|line| line.unread > 0) {
+            return Err(error_response(StatusCode::PAYLOAD_TOO_LARGE, "HTTP body is too large"));
+        }
+        Ok(self.request.body())
+    }
+
+    /// Its body, to be read in parts. It may be of any length, so whoever
+    /// takes it needs a limit of its own.
+    pub fn take_body(&mut self) -> Body {
+        let coming = self.line.as_ref().is_some_and(|line| line.unread > 0);
+        let home = Arc::new(Mutex::new(None));
+        self.home = Some(Arc::clone(&home));
+        Body::new(self.request.take_body(), if coming { self.line.take() } else { None }, home)
     }
 
     /// Its headers.
@@ -152,7 +181,8 @@ impl Call {
 
     /// The connection, for an extractor that answers by itself.
     pub fn take_line(&mut self) -> Option<Line> {
-        let mut line = self.line.take()?;
+        let left = self.home.take();
+        let mut line = self.line.take().or_else(|| left?.lock().take())?;
         line.always = self.always.clone();
         line.id = self.id.clone();
         Some(line)
