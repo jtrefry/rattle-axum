@@ -26,12 +26,6 @@ local_path_override(
     path = "../rattle-crypto",
 )
 
-bazel_dep(name = "rattle_gzip")
-local_path_override(
-    module_name = "rattle_gzip",
-    path = "../rattle-gzip",
-)
-
 bazel_dep(name = "rattle_base")
 local_path_override(
     module_name = "rattle_base",

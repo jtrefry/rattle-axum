@@ -22,7 +22,6 @@ mod remote;
 mod run;
 mod serve;
 mod service;
-pub mod ws;
 
 pub use axum_core::{
     error_response, form_field, form_parameter, http, json, log, new_request_id, pause, print, random_bytes,
