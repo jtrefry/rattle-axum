@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-axum: Routes, handlers, and a server. Every route checks its caller. The picture is of Emberheart, a dark rattlesnake by a campfire.">
+  <img src="docs/brand/banner.jpg" width="100%" alt="rattle-framework-axum: Routes, handlers, and a server. Every route checks its caller. The picture is of Emberheart, a dark rattlesnake by a campfire.">
 </p>
 
-<h1 align="center">rattle-axum</h1>
+<h1 align="center">rattle-framework-axum</h1>
 
 <p align="center">
   <b>A web server for <a href="https://github.com/anthropics/rattle">Rattle</a>, where the compiler finds mistakes in your routes.</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/jtrefry/rattle-axum/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-axum/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/jtrefry/rattle-framework-axum/actions/workflows/test.yml"><img src="https://github.com/jtrefry/rattle-framework-axum/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
   <img src="https://img.shields.io/badge/never_panics-proved-12a071" alt="Never panics: proved">
   <img src="https://img.shields.io/badge/status-research_preview-orange" alt="Status: research preview">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
@@ -25,13 +25,13 @@ You write one function for each route, and one table that lists all the routes. 
 
 The names follow Rust's popular [`axum`](https://docs.rs/axum) library, so they look familiar to many people and AI agents. The main difference is the table of routes, which the compiler checks here.
 
-**Building an app?** Start with a framework: [rattle-web](https://github.com/jtrefry/rattle-web) for websites, or [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) for JSON APIs. This library is one of the parts they are built from, and you can also use it on its own.
+**Building an app?** Start with a framework: [rattle-framework-web](https://github.com/jtrefry/rattle-framework-web) for websites, or [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api) for JSON APIs. This library is one of the parts they are built from, and you can also use it on its own.
 
 ## Why it is built this way
 
 Web servers have a few kinds of mistakes that are easy to make and hard to see in a review: a route that never checks who is calling, a route that can never run, and a request that crashes the server. Here all three stop the build, so they cannot reach your users.
 
-The library has two parts, `axum` and `axum-core`. Apps use `axum`, which includes the server. Add-ons such as [rattle-session](https://github.com/jtrefry/rattle-session) use only `axum-core`, so you can add them and test them without a server.
+The library has two parts, `axum` and `axum-core`. Apps use `axum`, which includes the server. Add-ons such as [rattle-framework-session](https://github.com/jtrefry/rattle-framework-session) use only `axum-core`, so you can add them and test them without a server.
 
 ## An example
 
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
 Two things to know when you write your own:
 
 - Each request gets a copy of the app's state, so `App` must implement `Clone`. Put anything large or shared in an `Arc`.
-- `SignedIn` is from [rattle-session](https://github.com/jtrefry/rattle-session). For an API with keys, use `ApiKey` from [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api).
+- `SignedIn` is from [rattle-framework-session](https://github.com/jtrefry/rattle-framework-session). For an API with keys, use `ApiKey` from [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api).
 
 ## What is included
 
@@ -190,8 +190,8 @@ If the handler stops in the middle, the connection closes and the browser can te
 - **Your own kind of caller** is a type that implements `Caller` and `FromRequest`.
 - **An argument that reads a long body in parts** should call `Call::take_body`. A body that is longer than the server's limit is normally refused with `413`, but one that is read this way can have any length. Set a limit of your own.
 - **An argument type that contains a `Path`** should set `CAPTURES` to the same number as that `Path`. The compiler needs it to check the routes.
-- **A framework** can wrap `routes!` in its own macro, to add its checks in front. [rattle-web](https://github.com/jtrefry/rattle-web) and [rattle-tiny-api](https://github.com/jtrefry/rattle-tiny-api) both do.
-- `axum::api::<App>()` returns the list of routes with their types. [rattle-typescript](https://github.com/jtrefry/rattle-typescript) uses it to write a client.
+- **A framework** can wrap `routes!` in its own macro, to add its checks in front. [rattle-framework-web](https://github.com/jtrefry/rattle-framework-web) and [rattle-framework-api](https://github.com/jtrefry/rattle-framework-api) both do.
+- `axum::api::<App>()` returns the list of routes with their types. [rattle-framework-typescript](https://github.com/jtrefry/rattle-framework-typescript) uses it to write a client.
 
 ## Add it to your app
 
@@ -209,11 +209,11 @@ If you set up your app by hand, add this to `MODULE.bazel`, and add `@rattle_fra
 bazel_dep(name = "rattle_framework_axum")
 local_path_override(
     module_name = "rattle_framework_axum",
-    path = "../rattle-axum",
+    path = "../rattle-framework-axum",
 )
 ```
 
-Rattle does not have a package registry yet, so your app has to list the folder of every library it uses. Add entries for `rattle-base`, `rattle-http` and `rattle-json` in the same way.
+Rattle does not have a package registry yet, so your app has to list the folder of every library it uses. Add entries for `rattle-framework-base`, `rattle-framework-http` and `rattle-framework-json` in the same way.
 
 ## See it in a real game
 
