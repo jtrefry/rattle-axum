@@ -35,35 +35,35 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-base
-          ref: 0000000000000000000000000000000000000000
+          ref: f047b313463a0ef7be11643a4856b16702fc4c58
           path: rattle-base
 
       - name: Check out rattle-http
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-http
-          ref: e072ff87db2fabc48ca13111bd2b6e988f4b9e48
+          ref: 4e1aa61d38d07d6cbce1627e1469918cec9b6a76
           path: rattle-http
 
       - name: Check out rattle-json
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-json
-          ref: e5e587aaac60463db3daa5cf38a34927f58b6540
+          ref: ab7fb3fbcd331b2bd3a30626d734636e5113f364
           path: rattle-json
 
       - name: Check out rattle-gzip
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-gzip
-          ref: 85184377514604af4c18eac4691dfe24b5ca5fae
+          ref: 4932b3b5f3857f603cbc8f6ad4809539464e4f52
           path: rattle-gzip
 
       - name: Check out rattle-crypto
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jtrefry/rattle-crypto
-          ref: e17d8a58462a994178b60f2f9f5a7134466068c5
+          ref: d86ce146ec45eccf44c1b2dfda6bb67a035d1a3f
           path: rattle-crypto
 
       - name: Install Bazelisk
