@@ -13,7 +13,8 @@ use axum_core::{
 };
 use base::{log, pause, spawn, Moment};
 use http::{
-    read_request, write_response, write_response_head, Buffered, Error, Limits, Method, Response, StatusCode, Wire,
+    read_request_body, read_request_start, write_response, write_response_head, Buffered, Error, Limits, Method, Request,
+    Response, StatusCode, Wire,
 };
 
 use crate::service::Service;
@@ -21,7 +22,8 @@ use crate::service::Service;
 /// Limits and timeouts for [`run`](crate::run).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServeConfig {
-    /// Header and body caps.
+    /// Header and body caps. Only a handler that reads the body in parts, such
+    /// as an upload, takes a longer one, up to a limit of its own.
     pub limits: Limits,
     /// Deadline for reading one whole request, also the longest idle wait
     /// between keep-alive requests, and the write timeout.
@@ -34,6 +36,9 @@ pub struct ServeConfig {
     /// should send a heartbeat more often than this.
     pub websocket_idle: Duration,
 }
+
+/// How long a client may go on sending after its answer.
+const LINGER: Duration = Duration::from_secs(2);
 
 impl ServeConfig {
     /// Default caps, a 30 second timeout, 256 connections, and a 60 second
@@ -194,8 +199,8 @@ fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Err
     let mut reader = Buffered::new(wire);
     loop {
         reader.source_mut().finish_within(config.timeout);
-        let mut request = match read_request(&mut reader, &config.limits) {
-            Ok(request) => request,
+        let (mut request, unread) = match read_whole_or_start(&mut reader, &mut writer, &config.limits) {
+            Ok(read) => read,
             Err(Error::UnexpectedEof) => return Ok(()),
             Err(error) => {
                 refuse(&mut writer, &error);
@@ -210,6 +215,8 @@ fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Err
         let used = Arc::new(AtomicBool::new(false));
         let line = Line {
             reader,
+            unread,
+            waiting: unread > 0 && request.waits_to_send(),
             used: Arc::clone(&used),
             idle: config.websocket_idle,
             about: about.clone(),
@@ -227,7 +234,7 @@ fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Err
         }
         // A handler that took the connection and then refused has dropped it.
         let line = call.take_line();
-        keep_alive = keep_alive && line.is_some();
+        keep_alive = keep_alive && line.as_ref().is_some_and(|line| line.unread == 0);
         response.set_header(REQUEST_ID_HEADER, &id);
         response.set_header("Connection", if keep_alive { "keep-alive" } else { "close" });
         log_answer(&about, &response, started);
@@ -238,8 +245,44 @@ fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Err
         }
         match line {
             Some(line) if keep_alive => reader = line.reader,
-            _ => return Ok(()),
+            Some(line) => {
+                let_answer_arrive(line);
+                return Ok(());
+            }
+            None => return Ok(()),
         }
+    }
+}
+
+/// Read a request. If its body is over the limit, the body stays in `reader`,
+/// and the number is its length.
+fn read_whole_or_start(reader: &mut Buffered, writer: &mut Wire, limits: &Limits) -> Result<(Request, usize), Error> {
+    let (request, length) = read_request_start(reader, limits)?;
+    if length > limits.max_body_bytes {
+        return Ok((request, length));
+    }
+    if length > 0 && request.waits_to_send() {
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    Ok((read_request_body(reader, request, length)?, 0))
+}
+
+/// Close a connection whose client may still be sending. Closing it at once
+/// would throw away the answer before the client has read it.
+fn let_answer_arrive(line: Line) {
+    let Line { mut reader, unread, answering, .. } = line;
+    drop(answering);
+    if unread == 0 {
+        return;
+    }
+    reader.source().finish();
+    reader.source_mut().finish_within(LINGER);
+    while let Ok(some) = reader.fill() {
+        let count = some.len();
+        if count == 0 {
+            return;
+        }
+        reader.consume(count);
     }
 }
 

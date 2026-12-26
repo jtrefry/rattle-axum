@@ -12,7 +12,7 @@ use json::Value;
 use http::{HeaderMap, Limits, Method, Request, Response, StatusCode, Uri, Version, Wire};
 
 use crate::{
-    api, call, routes, serve_until, with, Answered, Call, Caller, Form, FromForm,
+    api, call, routes, serve_until, with, Answered, Body, Call, Caller, Form, FromForm,
     FromRequest, HttpError, IntoResponse, Json, JsonText, Operation, Parameter, Path, Query, ServeConfig, State, Stopping, Stream,
 };
 
@@ -128,6 +128,35 @@ fn report(stream: Stream) -> Result<Answered, HttpError> {
     parts.finish()
 }
 
+/// A body that its handler reads in parts.
+struct Sent(Body);
+
+impl<S> FromRequest<S> for Sent {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Sent, Response> {
+        Ok(Sent(call.take_body()))
+    }
+
+    fn describe(operation: &mut Operation, _types: &mut json::Types) {
+        operation.files = true;
+    }
+}
+
+/// How long a body is, and the sum of its bytes.
+fn measure(Sent(mut body): Sent) -> Result<String, HttpError> {
+    if body.left() > 5_000_000 {
+        return Err(HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "at most 5 MB"));
+    }
+    let (mut length, mut sum, mut part) = (0usize, 0u64, [0u8; 1000]);
+    loop {
+        let count = body.read(&mut part).map_err(|_| HttpError::bad_request("the body broke off"))?;
+        if count == 0 {
+            return Ok(format!("{length} bytes, {sum}, {} left", body.left()));
+        }
+        length += count;
+        sum += part[..count].iter().map(|byte| u64::from(*byte)).sum::<u64>();
+    }
+}
+
 routes! { App {
     /// Whether the process answers
     GET "/health" public => health,
@@ -143,6 +172,7 @@ routes! { App {
     GET "/six" => six,
     GET "/report" public => report,
     GET "/who" public => who,
+    POST "/measure" public => measure,
 } }
 
 fn request(method: Method, path: &str, headers: &[(&str, &str)], body: &str) -> Request {
@@ -486,6 +516,92 @@ fn bad_and_slow_requests_are_refused() {
     }
     rest(&mut stream);
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A server that reads bodies of up to 16 bytes by itself.
+fn small() -> ServeConfig {
+    let mut config = quick(2000);
+    config.limits = Limits::with_caps(8192, 16);
+    config
+}
+
+fn put(caller: &str, body: &str) -> String {
+    let length = body.len();
+    format!("PUT /tasks/7 HTTP/1.1\r\nHost: a\r\n{caller}Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}")
+}
+
+#[test]
+fn a_long_body_is_refused_only_after_the_caller_is_known() {
+    let long = format!("{{\"title\":\"{}\",\"done\":true}}", "x".repeat(100));
+    // Without its caller, a route says nothing about the body.
+    let body = exchange(small(), &put("", &long));
+    assert!(body.starts_with("HTTP/1.1 401 Unauthorized\r\n") && body.contains("Connection: close\r\n"), "{body}");
+    let body = exchange(small(), &put("X-Me: ana\r\n", &long));
+    assert!(body.starts_with("HTTP/1.1 413 Payload Too Large\r\n") && body.contains("Connection: close\r\n"), "{body}");
+    // What follows is the rest of the body, and never read as a request.
+    let hidden = format!("{}GET /health HTTP/1.1\r\nHost: a\r\n\r\n", "x".repeat(30));
+    let body = exchange(small(), &put("X-Me: ana\r\n", &hidden));
+    assert_eq!(body.matches("HTTP/1.1 ").count(), 1, "{body}");
+}
+
+#[test]
+fn a_handler_reads_a_long_body_in_parts() {
+    let sent = "ab".repeat(100_000);
+    let ask = |path: &str, length: usize| format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {length}\r\n\r\n");
+    let next = "GET /health HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    // It is read to the end, so the connection goes on.
+    let body = exchange(small(), &format!("{}{sent}{next}", ask("/measure", sent.len())));
+    assert!(body.contains("200000 bytes, 19500000, 0 left") && body.ends_with("\r\n\r\nok"), "{body}");
+    let body = exchange(small(), &format!("{}abc{next}", ask("/measure", 3)));
+    assert!(body.contains("3 bytes, 294, 0 left") && body.ends_with("\r\n\r\nok"), "{body}");
+    // In a test with no network too.
+    let response = call(&app(), &request(Method::Post, "/measure", &[], "abc"));
+    assert_eq!(text(&response), (200, "3 bytes, 294, 0 left".to_string()));
+
+    let (server, _serving) = start(small());
+    let mut stream = connect(&server);
+    stream.write_all(format!("{}abc", ask("/measure", 100)).as_bytes()).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(rest(&mut stream).contains("the body broke off"));
+}
+
+#[test]
+fn an_answer_arrives_while_the_body_is_still_on_its_way() {
+    // More than the buffers of a connection hold. If the server closed it at
+    // once, the client would lose the answer.
+    let sent = "x".repeat(6_000_000);
+    for (path, status) in [("/measure", "413 Payload Too Large"), ("/subscribe", "415 Unsupported Media Type")] {
+        let head = format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", sent.len());
+        let body = exchange(small(), &format!("{head}{sent}"));
+        assert!(body.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{body}");
+    }
+    // One that never stops is cut off.
+    let (server, _serving) = start(small());
+    let mut stream = connect(&server);
+    stream.write_all(b"POST /measure HTTP/1.1\r\nHost: a\r\nContent-Length: 6000000\r\n\r\n").unwrap();
+    let started = Instant::now();
+    while stream.write_all(b"x").is_ok() && started.elapsed() < Duration::from_secs(8) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "still open");
+}
+
+#[test]
+fn a_client_that_waits_is_told_to_go_on_only_if_the_body_is_wanted() {
+    let (server, _serving) = start(small());
+    for length in [10usize, 1000] {
+        let mut stream = connect(&server);
+        let head = format!("POST /measure HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut told = [0u8; 25];
+        stream.read_exact(&mut told).unwrap();
+        assert_eq!(&told, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream.write_all("b".repeat(length).as_bytes()).unwrap();
+        assert!(rest(&mut stream).ends_with(&format!("{length} bytes, {}, 0 left", length * 98)));
+    }
+    let mut stream = connect(&server);
+    stream.write_all(b"PUT /tasks/7 HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n").unwrap();
+    assert!(rest(&mut stream).starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 }
 
 #[test]

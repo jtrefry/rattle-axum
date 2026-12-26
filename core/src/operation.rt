@@ -45,6 +45,8 @@ pub struct Operation {
     pub query: Vec<Parameter>,
     /// The fields of the form it takes, when it takes one.
     pub form: Vec<Parameter>,
+    /// It takes a form with files, as `multipart/form-data`.
+    pub files: bool,
 }
 
 impl Operation {
@@ -63,6 +65,7 @@ impl Operation {
             captures: Vec::new(),
             query: Vec::new(),
             form: Vec::new(),
+            files: false,
         }
     }
 

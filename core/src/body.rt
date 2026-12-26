@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT
+
+//! A request's body, read in parts.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base::Mutex;
+
+use crate::call::Line;
+
+/// A request's body, for an extractor that reads it in parts, however long it
+/// is. [`Call::take_body`](crate::Call::take_body) gives it.
+pub struct Body {
+    /// What the server has read already.
+    ready: Vec<u8>,
+    at: usize,
+    /// Where the rest comes from.
+    line: Option<Line>,
+    /// Where the connection goes back to, for the answer.
+    home: Arc<Mutex<Option<Line>>>,
+}
+
+impl Body {
+    pub(crate) fn new(ready: Vec<u8>, line: Option<Line>, home: Arc<Mutex<Option<Line>>>) -> Body {
+        Body { ready, at: 0, line, home }
+    }
+
+    /// How many bytes are still to be read. This is what the client promised,
+    /// so check it against a limit first.
+    pub fn left(&self) -> usize {
+        let coming = self.line.as_ref().map_or(0, |line| line.unread);
+        self.ready.len().saturating_sub(self.at).saturating_add(coming)
+    }
+
+    /// Take at most `wait` from now for the whole body. Otherwise it is the
+    /// server's own limit for a request.
+    pub fn finish_within(&mut self, wait: Duration) {
+        if let Some(line) = &mut self.line {
+            line.reader.source_mut().finish_within(wait);
+        }
+    }
+
+    /// Read some bytes into `out`, and say how many. Zero means the end.
+    pub fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let ready = self.ready.get(self.at..).unwrap_or(&[]);
+        if !ready.is_empty() {
+            let count = copy(out, ready);
+            self.at = self.at.saturating_add(count);
+            return Ok(count);
+        }
+        let Some(line) = &mut self.line else {
+            return Ok(0);
+        };
+        if line.unread == 0 {
+            return Ok(0);
+        }
+        if line.waiting {
+            line.waiting = false;
+            line.reader.source().writer()?.write(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        let some = line.reader.fill()?;
+        if some.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let count = copy(out, some.get(..line.unread).unwrap_or(some));
+        line.reader.consume(count);
+        line.unread = line.unread.saturating_sub(count);
+        Ok(count)
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if let Some(line) = self.line.take() {
+            *self.home.lock() = Some(line);
+        }
+    }
+}
+
+fn copy(out: &mut [u8], from: &[u8]) -> usize {
+    let mut count = 0usize;
+    for (slot, byte) in out.iter_mut().zip(from) {
+        *slot = *byte;
+        count = count.saturating_add(1);
+    }
+    count
+}

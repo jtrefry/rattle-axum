@@ -23,7 +23,7 @@ mod service;
 
 pub use axum_core::{
     error_response, form_field, form_parameter, http, json, log, new_request_id, pause, print, random_bytes,
-    refuse_cross_site, request_id, same_origin, shown, spawn, unauthorized, unix_time, with, Answered, Api, Call, Caller,
+    refuse_cross_site, request_id, same_origin, shown, spawn, unauthorized, unix_time, with, Answered, Api, Body, Call, Caller,
     Cookies, Dict, Form, FromCaptures, FromField, FromForm, FromRequest, HttpError, IntoResponse, Json, JsonText, Moment,
     Mutex, MutexGuard, Operation, Parameter, Parts, Path, Query, State, Stream, Watched, With, REQUEST_ID_HEADER,
 };
