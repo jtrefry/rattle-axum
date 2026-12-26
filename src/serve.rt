@@ -86,6 +86,7 @@ impl Default for Stopping {
 /// A connection that somebody has just opened.
 pub struct Connection {
     stream: TcpStream,
+    peer: IpAddr,
     config: ServeConfig,
     stopping: Stopping,
     answering: Arc<AtomicUsize>,
@@ -112,8 +113,8 @@ pub fn serve_until<A: Service>(
     let open = Arc::new(AtomicUsize::new(0));
     let answering = Arc::new(AtomicUsize::new(0));
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
+        let (stream, from) = match listener.accept() {
+            Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
@@ -129,6 +130,7 @@ pub fn serve_until<A: Service>(
             Arc::clone(&service),
             Connection {
                 stream,
+                peer: plain(from.ip()),
                 config,
                 stopping: stopping.clone(),
                 answering: Arc::clone(&answering),
@@ -161,6 +163,15 @@ fn wake_address(local: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, local.port())
 }
 
+/// The IPv4 address in one such as `::ffff:192.0.2.1`, which is how a server
+/// that listens on both kinds sees it.
+fn plain(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(inner) => inner.to_canonical(),
+        other => other,
+    }
+}
+
 fn reject_busy(stream: TcpStream, timeout: Duration) {
     let _ = stream.set_write_timeout(Some(timeout));
     let mut writer = Wire::new(stream);
@@ -176,7 +187,7 @@ pub fn converse<A: Service>(service: &A, connection: Connection) {
 }
 
 fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Error> {
-    let Connection { stream, config, stopping, answering, _open } = connection;
+    let Connection { stream, peer, config, stopping, answering, _open } = connection;
     stream.set_write_timeout(Some(config.timeout))?;
     let wire = Wire::new(stream);
     let mut writer = wire.writer()?;
@@ -206,6 +217,7 @@ fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Err
             answering: Some(Counted::new(&answering)),
             always: Vec::new(),
             id: String::new(),
+            peer: Some(peer),
         };
         let started = line.started;
         let mut call = Call::on(request, line);

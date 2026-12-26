@@ -103,6 +103,21 @@ fn six(_me: Me, _a: State<App>, _b: Method, _c: Uri, _d: HeaderMap, _e: crate::C
     "six"
 }
 
+/// The address that the call came from.
+struct Peer(String);
+
+impl<S> FromRequest<S> for Peer {
+    fn from_request(call: &mut Call, _state: &S) -> Result<Peer, Response> {
+        Ok(Peer(call.peer().map_or_else(|| "nobody".to_string(), |address| address.to_string())))
+    }
+
+    fn describe(_operation: &mut Operation, _types: &mut json::Types) {}
+}
+
+fn who(Peer(address): Peer) -> String {
+    address
+}
+
 fn report(stream: Stream) -> Result<Answered, HttpError> {
     let mut head = Response::new(StatusCode::OK, Vec::new());
     head.set_header("Content-Type", "text/html; charset=utf-8");
@@ -140,6 +155,7 @@ routes! { App {
     PUT "/tasks/{id}" => rename,
     GET "/six" => six,
     GET "/report" public => report,
+    GET "/who" public => who,
     /// Echo
     GET "/live" public => echo,
 } }
@@ -448,6 +464,25 @@ fn one_connection_answers_many_requests() {
     let (_, head) = body.split_once("\r\n\r\nok").unwrap();
     assert!(head.contains("Content-Length: 2\r\n") && head.contains("Connection: close\r\n"));
     assert!(head.ends_with("\r\n\r\n"));
+}
+
+#[test]
+fn a_call_says_which_address_it_came_from() {
+    // What the caller claims about itself changes nothing.
+    let asked = "GET /who HTTP/1.1\r\nHost: localhost\r\nX-Real-IP: 192.0.2.9\r\nX-Forwarded-For: 192.0.2.9\r\nConnection: close\r\n\r\n";
+    assert!(exchange(ServeConfig::new(), asked).ends_with("\r\n\r\n127.0.0.1"));
+    assert_eq!(get("/who").1, "nobody");
+    let mut call = Call::new(request(Method::Get, "/who", &[], "")).with_peer("192.0.2.1".parse().unwrap());
+    assert_eq!(crate::Service::answer(&app(), &mut call).body(), b"192.0.2.1");
+    // A server that listens on both kinds sees IPv4 inside IPv6.
+    let listener = TcpListener::bind("[::]:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = Server { port, stopping: Stopping::new() };
+    let heard = server.stopping.clone();
+    thread::spawn(move || serve_until(listener, app(), heard, ServeConfig::new()).unwrap());
+    let mut stream = connect(&server);
+    stream.write_all(asked.as_bytes()).unwrap();
+    assert!(rest(&mut stream).ends_with("\r\n\r\n127.0.0.1"));
 }
 
 #[test]

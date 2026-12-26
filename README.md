@@ -172,7 +172,7 @@ fn refuse_banned(app: &App, call: &mut Call) -> Option<Response> {
 }
 ```
 
-The checks run in order, and the first refusal is the answer. A check can also call `call.lock()` to let only public routes answer, `call.hide_routes()` to give strangers `401` for a route that does not exist, or `call.always(name, value)` to add a header to every response. Without a list, `refuse_cross_site` runs alone. Keep it in a list of your own, or another site's page can change things for a visitor who is signed in with a cookie.
+The checks run in order, and the first refusal is the answer. A check can also call `call.lock()` to let only public routes answer, `call.hide_routes()` to give strangers `401` for a route that does not exist, or `call.always(name, value)` to add a header to every response. `call.peer()` is the address of whoever opened the connection, which is your proxy if you have one. Without a list, `refuse_cross_site` runs alone. Keep it in a list of your own, or another site's page can change things for a visitor who is signed in with a cookie.
 
 ## Tests
 

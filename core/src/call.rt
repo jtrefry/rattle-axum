@@ -3,6 +3,7 @@
 //! One request on its way through a service.
 
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ pub struct Call {
     hidden: bool,
     /// Headers for every response that lacks them.
     always: Vec<(&'static str, &'static str)>,
+    peer: Option<IpAddr>,
     line: Option<Line>,
 }
 
@@ -43,6 +45,8 @@ pub struct Line {
     /// What [`Call::always`] asked for.
     pub always: Vec<(&'static str, &'static str)>,
     pub id: String,
+    /// Who opened the connection.
+    pub peer: Option<IpAddr>,
 }
 
 impl Line {
@@ -77,6 +81,7 @@ impl Call {
             answering: None,
             always: Vec::new(),
             id: String::new(),
+            peer: None,
         };
         Call::on(request, line)
     }
@@ -84,7 +89,31 @@ impl Call {
     /// A call for `request`, which came on `line`. The server makes it.
     pub fn on(request: Request, line: Line) -> Call {
         let id = request.headers().get(REQUEST_ID_HEADER).unwrap_or("").to_string();
-        Call { request, id, captures: Vec::new(), locked: false, hidden: false, always: Vec::new(), line: Some(line) }
+        Call {
+            request,
+            id,
+            captures: Vec::new(),
+            locked: false,
+            hidden: false,
+            always: Vec::new(),
+            peer: line.peer,
+            line: Some(line),
+        }
+    }
+
+    /// This call, as if it came from `address`, for a test.
+    pub fn with_peer(mut self, address: IpAddr) -> Call {
+        self.peer = Some(address);
+        self
+    }
+
+    /// The address of whoever opened the connection. Behind a proxy, that is
+    /// the proxy. `None` if there is no connection, as in a test.
+    ///
+    /// A header such as `X-Real-IP` is only as good as whoever wrote it, so
+    /// believe one only if this is your own proxy.
+    pub fn peer(&self) -> Option<IpAddr> {
+        self.peer
     }
 
     /// The request.
