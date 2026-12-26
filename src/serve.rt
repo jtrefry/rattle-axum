@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum_core::{
+    error_response, log_answer, new_request_id, request_id, shown, Call, Counted, Line, REQUEST_ID_HEADER,
+};
+use base::{log, pause, spawn, Moment};
 use http::{
-    Buffered, Error, Limits, Method, Moment, Response, StatusCode, Wire, log, pause, read_request,
-    spawn, write_response, write_response_head,
+    read_request, write_response, write_response_head, Buffered, Error, Limits, Method, Response, StatusCode, Wire,
 };
 
-use crate::call::{Call, Line};
-use crate::request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
-use crate::response::{error_response, shown};
 use crate::service::Service;
 
 /// Limits and timeouts for [`run`](crate::run).
@@ -83,25 +83,10 @@ impl Default for Stopping {
     }
 }
 
-/// Counts one of something, until dropped.
-pub(crate) struct Counted(Arc<AtomicUsize>);
-
-impl Counted {
-    pub(crate) fn new(count: &Arc<AtomicUsize>) -> Counted {
-        count.fetch_add(1, Ordering::SeqCst);
-        Counted(Arc::clone(count))
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 /// A connection that somebody has just opened.
 pub struct Connection {
     stream: TcpStream,
+    peer: IpAddr,
     config: ServeConfig,
     stopping: Stopping,
     answering: Arc<AtomicUsize>,
@@ -128,8 +113,8 @@ pub fn serve_until<A: Service>(
     let open = Arc::new(AtomicUsize::new(0));
     let answering = Arc::new(AtomicUsize::new(0));
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
+        let (stream, from) = match listener.accept() {
+            Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
@@ -145,6 +130,7 @@ pub fn serve_until<A: Service>(
             Arc::clone(&service),
             Connection {
                 stream,
+                peer: plain(from.ip()),
                 config,
                 stopping: stopping.clone(),
                 answering: Arc::clone(&answering),
@@ -177,6 +163,15 @@ fn wake_address(local: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, local.port())
 }
 
+/// The IPv4 address in one such as `::ffff:192.0.2.1`, which is how a server
+/// that listens on both kinds sees it.
+fn plain(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(inner) => inner.to_canonical(),
+        other => other,
+    }
+}
+
 fn reject_busy(stream: TcpStream, timeout: Duration) {
     let _ = stream.set_write_timeout(Some(timeout));
     let mut writer = Wire::new(stream);
@@ -192,7 +187,7 @@ pub fn converse<A: Service>(service: &A, connection: Connection) {
 }
 
 fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Error> {
-    let Connection { stream, config, stopping, answering, _open } = connection;
+    let Connection { stream, peer, config, stopping, answering, _open } = connection;
     stream.set_write_timeout(Some(config.timeout))?;
     let wire = Wire::new(stream);
     let mut writer = wire.writer()?;
@@ -222,6 +217,7 @@ fn answer_all<A: Service>(service: &A, connection: Connection) -> Result<(), Err
             answering: Some(Counted::new(&answering)),
             always: Vec::new(),
             id: String::new(),
+            peer: Some(peer),
         };
         let started = line.started;
         let mut call = Call::on(request, line);
@@ -263,6 +259,3 @@ fn refuse(writer: &mut Wire, error: &Error) {
     let _ = write_response(writer, &response);
 }
 
-pub(crate) fn log_answer(about: &str, response: &Response, started: Moment) {
-    log(&format!("{about} status={} duration_ms={}", response.status().as_u16(), started.elapsed().as_millis()));
-}

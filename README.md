@@ -70,6 +70,7 @@ fn main() -> ExitCode {
 
 - **A route that nobody guards.** Unless a route says `public`, its handler's first argument must be a `Caller`, an extractor that signs the caller in. `SignedIn` from [`rattle-web`](https://github.com/jtrefry/rattle-web) is one. To write your own, implement `FromRequest` and `Caller`. The error says that the arguments don't implement `StartsWithCaller`.
 - **A route that can never run**, since an earlier one takes all its requests. The error names `an_earlier_route_takes_its_requests`.
+- **A handler that takes more from the path than the route captures**, such as a `Path` of two values on `/notes/{id}`. The error names `the_path_captures_too_little_for_its_handler`.
 - **A handler that could crash the server.** `#![never_panics]` at the top of the app covers every function in it, and this library is proved the same way. An index that may be out of range, a sum that may overflow, or an `unwrap` stops the build at its line. Write `get`, `saturating_add`, or `?`. Copy `proofs/Lib.antt` from this repo into the app, which lets the compiler prove ordinary code by itself.
 
 `refused/` has a small app for each, and `refused/check.sh` checks that the build refuses them.
@@ -81,7 +82,7 @@ fn main() -> ExitCode {
 - Header and body sizes, the time to send a request, and the number of connections are capped. `ServeConfig` changes the caps.
 - Each request has an ID, in the `x-request-id` header and in the log.
 - `run` stops cleanly on `SIGINT` or `SIGTERM`: it finishes the requests it has. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`.
-- `axum::api::<App>()` lists the routes and their types, and `.openapi(title, version)` makes an OpenAPI 3.1 document of them. Nothing lists the routes a second time.
+- `axum::api::<App>()` lists the routes and their types, and `axum::openapi(&api, title, version)` makes an OpenAPI 3.1 document of them. Nothing lists the routes a second time.
 
 ## Handlers
 
@@ -158,13 +159,34 @@ These standard items may panic, so an app with `#![never_panics]` cannot use the
 | `HashMap`, `BTreeMap` | `axum::Dict` |
 | Reading `/dev/urandom` | `axum::random_bytes::<32>()` |
 
+## Checks before every call
+
+```rust
+routes! { App, [axum::refuse_cross_site, refuse_banned] {
+    GET "/notes/{id}" => note,
+} }
+
+fn refuse_banned(app: &App, call: &mut Call) -> Option<Response> {
+    let name = call.headers().get("x-name")?;
+    app.is_banned(name).then(|| HttpError::unavailable("come back later").into())
+}
+```
+
+The checks run in order, and the first refusal is the answer. A check can also call `call.lock()` to let only public routes answer, `call.hide_routes()` to give strangers `401` for a route that does not exist, or `call.always(name, value)` to add a header to every response. `call.peer()` is the address of whoever opened the connection, which is your proxy if you have one. Without a list, `refuse_cross_site` runs alone. Keep it in a list of your own, or another site's page can change things for a visitor who is signed in with a cookie.
+
 ## Tests
 
 `axum::call(&app, &request)` answers a request without a network.
 
+## For a library that adds something
+
+Build it on `axum-core`, in `core/`, and not on `axum`. It has the extractors, `Caller`, `Call`, responses, and the list of routes, and nothing about running a server, so an add-on brings none of that along. Depend on `@rattle_axum//core:axum_core`. An app needs only `axum`, which has the same names.
+
+An extractor that holds a `Path` sets `CAPTURES` to that one's number, so the build can still check the route.
+
 ## For a framework
 
-`service!` is `routes!` with a choice of who may call a route that is not public (`signed_in`, or `keyed` for one key for the whole service) and a function that runs before every call. That function can refuse, lock all but the public routes, or give every response a header with `call.always(name, value)`. [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) are built on it. Keys are compared as SHA-256 digests in constant time with `token_allowed`.
+`service!` is `routes!` with a choice of who may call a route that is not public (`signed_in`, or `keyed` for one key for the whole service). It takes the checks too. [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) are built on it. Keys are compared as SHA-256 digests in constant time with `token_allowed`.
 
 ## See it in a live game
 

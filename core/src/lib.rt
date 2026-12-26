@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT
+
+//! What a request handler works with: the call, extractors, answers, and who
+//! is calling. There is nothing here about running a server.
+//!
+//! A library that adds something for handlers, such as sessions or rate
+//! limits, is built on this and not on `axum`. An app uses `axum`, which has
+//! all these names too.
+//!
+//! What an add-on needs:
+//!
+//! - [`FromRequest`], to be an argument of a handler, and [`Caller`], to say
+//!   who calls.
+//! - [`Call`], which a check that runs before every request gets. It can
+//!   refuse, [`Call::lock`] all but the public routes, or add a header to
+//!   every answer with [`Call::always`].
+//! - [`Call::take_line`], to take over the connection, as WebSockets do.
+//! - [`Api`], to write something from the list of routes.
+//!
+//! The whole library is proved not to panic.
+
+#![dialect(Rust)]
+#![never_panics]
+
+mod api;
+mod call;
+mod caller;
+mod error;
+mod extract;
+mod form;
+mod operation;
+mod origin;
+pub mod path;
+mod query;
+mod request_id;
+mod response;
+mod stream;
+
+pub use api::Api;
+pub use base::{log, pause, print, random_bytes, spawn, unix_time, Moment, Mutex, MutexGuard, Watched};
+pub use call::{log_answer, unauthorized, Call, Counted, Line};
+pub use caller::Caller;
+pub use error::HttpError;
+pub use extract::{FromCaptures, FromRequest, Json, Path, Query, State};
+pub use form::{form_field, form_parameter, Cookies, Form, FromField, FromForm};
+pub use http;
+pub use json;
+pub use json::Dict;
+pub use operation::{Operation, Parameter};
+pub use origin::{refuse_cross_site, same_origin, same_origin_headers};
+pub use request_id::{new_request_id, request_id, REQUEST_ID_HEADER};
+pub use response::{error_response, shown, with, Answered, IntoResponse, JsonText, With};
+pub use stream::{Parts, Stream};

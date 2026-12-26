@@ -89,3 +89,15 @@ impl From<HttpError> for Response {
         error.into_response()
     }
 }
+
+/// So a handler can use `?` on anything that reads or writes, such as a store.
+/// The details go to the log, and the caller learns none of them.
+impl From<std::io::Error> for HttpError {
+    fn from(error: std::io::Error) -> HttpError {
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            return HttpError::bad_request("the request has a value that cannot be used");
+        }
+        base::log(&crate::response::shown(&error));
+        HttpError::internal("server error")
+    }
+}

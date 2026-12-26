@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use http::{Request, Response};
 
-use crate::api::Api;
-use crate::call::Call;
+use axum_core::{Api, Call};
+
 use crate::serve::Connection;
 
 /// An app that answers requests. [`routes!`](crate::routes) writes the impl.
@@ -54,33 +54,48 @@ pub fn call<A: Service>(app: &A, request: &Request) -> Response {
 /// route is its documentation, and its handler's types are the rest.
 ///
 /// A request that can change something, from a page on another site, is
-/// refused before any handler.
+/// refused before any handler. For other checks, list them before the routes.
+/// They run in order before every call, and the first refusal is the answer:
+///
+/// ```rust
+/// routes! { App, [axum::refuse_cross_site, limit] { ... } }
+/// ```
+///
+/// Each is a `fn(&App, &mut Call) -> Option<Response>`. A list without
+/// [`refuse_cross_site`](crate::refuse_cross_site) lets other sites' pages
+/// change things for a visitor who is signed in with a cookie.
 ///
 /// These stop the build:
 ///
 /// - A route that is not `public`, and whose handler does not start with a
 ///   [`Caller`](crate::Caller), such as `SignedIn`.
 /// - A route that can never run, since an earlier one takes its requests.
+/// - A handler that takes more from the path than the route captures.
 /// - With `#![never_panics]` in the app, a handler that could panic.
 #[macro_export]
 macro_rules! routes {
     ($state:ty { $($routes:tt)* }) => {
-        $crate::service! { $state, signed_in, $crate::refuse_cross_site, { $($routes)* } }
+        $crate::service! { $state, signed_in, [$crate::refuse_cross_site], { $($routes)* } }
+    };
+    ($state:ty, [$($before:path),* $(,)?] { $($routes:tt)* }) => {
+        $crate::service! { $state, signed_in, [$($before),*], { $($routes)* } }
     };
 }
 
 /// [`routes!`](crate::routes) for a framework: with who may call a route that
-/// is not public (`signed_in` or `keyed`), and what runs before every call. That
+/// is not public (`signed_in` or `keyed`), and what runs before every call. Each
 /// can refuse, [`Call::lock`](crate::Call::lock) all but the public routes, or
 /// give every response a header with [`Call::always`](crate::Call::always).
 #[macro_export]
 macro_rules! service {
-    ($state:ty, $rule:ident, $before:path, {
+    ($state:ty, $rule:ident, [$($before:path),* $(,)?], {
         $($(#[doc = $doc:literal])* $method:ident $path:literal $($access:ident)? => $handler:path),* $(,)?
     }) => {
         impl $crate::Service for $state {
             fn answer(&self, call: &mut $crate::Call) -> $crate::http::Response {
-                let response = match $before(self, call) {
+                let mut refusal: Option<$crate::http::Response> = None;
+                $(if refusal.is_none() { refusal = $before(self, call); })*
+                let response = match refusal {
                     Some(refusal) => refusal,
                     None => $crate::Routes::route(self, call),
                 };
@@ -119,7 +134,11 @@ macro_rules! service {
         const _: () = {
             const ROUTES: &[&str] = &[$(concat!(stringify!($method), " ", $path)),*];
             $($crate::an_earlier_route_takes_its_requests(ROUTES, concat!(stringify!($method), " ", $path));)*
+            $($crate::the_path_captures_too_little_for_its_handler::<$state, _, _>(&$handler, $path);)*
         };
+    };
+    ($state:ty, $rule:ident, $before:path, { $($routes:tt)* }) => {
+        $crate::service! { $state, $rule, [$before], { $($routes)* } }
     };
 }
 

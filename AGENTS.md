@@ -7,6 +7,7 @@
 - Follow Axum names where the two do the same thing: handlers, extractors, `State`.
 - Routes are one `routes!` table. A mistake in it should stop the build, not the server. Add an app to `refused/` for each kind.
 - The library is proved never to panic, with no exceptions. Do not add a `panics_only_if` that a running server could reach, or a `proved = False` outside tests.
+- `core/` is what add-ons are built on. Put nothing there about running a server, and nothing that only an app needs.
 - Keep this library minimal. Leave names and layout ready to grow toward Axum.
 - Use the Rust dialect and Bazel. Start each file with `SPDX-License-Identifier: MIT`. Put no copyright notice of our own on anything, and keep every notice of an outside project.
 - Return `Result` from IO and handlers. Map errors to HTTP responses.

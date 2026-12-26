@@ -35,5 +35,6 @@ else
 fi
 expect unchecked "doesn't implement \`StartsWithCaller\`" "$@"
 expect shadowed "an_earlier_route_takes_its_requests" "$@"
+expect short "the_path_captures_too_little_for_its_handler" "$@"
 expect crash '`note` has goals' "$@"
 exit "$failed"
