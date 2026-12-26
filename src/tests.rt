@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use json::Value;
 use http::{HeaderMap, Limits, Method, Request, Response, StatusCode, Uri, Version, Wire};
 
 use crate::{
-    api, bearer_token, call, openapi, routes, serve_until, service, token_allowed, with, Answered, Call, Caller, Form, FromForm,
-    FromRequest, HttpError, IntoResponse, Json, JsonText, Operation, Path, Query, ServeConfig, State, Stopping, Stream,
+    api, call, routes, serve_until, with, Answered, Call, Caller, Form, FromForm,
+    FromRequest, HttpError, IntoResponse, Json, JsonText, Operation, Parameter, Path, Query, ServeConfig, State, Stopping, Stream,
 };
 
 #[derive(Clone)]
@@ -37,7 +38,9 @@ impl<S> FromRequest<S> for Me {
         }
     }
 
-    fn describe(_operation: &mut Operation, _types: &mut json::Types) {}
+    fn describe(operation: &mut Operation, _types: &mut json::Types) {
+        operation.caller = Some("header");
+    }
 }
 
 #[derive(json::FromJson, json::ToJson, json::Schema)]
@@ -209,36 +212,35 @@ fn a_service_describes_itself() {
     assert_eq!(rename.id(), "putTasksId");
     assert_eq!(rename.summary, "Rename a task, and say who did");
     assert!(!rename.public);
-    let document = json::to_string(&openapi(&api, "Test", "1")).unwrap();
-    for part in [
-        r##""requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
-        r##""200":{"description":"OK","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Task"}}}}"##,
-        r#""summary":"Whether the process answers""#,
-        r#""name":"id","in":"path","required":true,"schema":{"type":"string"}"#,
-        r#""name":"list","in":"path","required":true,"schema":{"type":"integer"}"#,
-        r#""name":"q","in":"query","required":true,"schema":{"type":"string"},"description":"Words to look for.""#,
-        r#""name":"page","in":"query","required":false,"schema":{"type":"integer"}"#,
-        r#""name":"type","in":"query","required":false,"schema":{"type":"array","items":{"type":"string"}}"#,
-        r#""name":"done","in":"query","required":false,"schema":{"type":"boolean"}"#,
-        r#"{"application/x-www-form-urlencoded":{"schema":{"type":"object","properties":{"q":{"type":"string","description":"Words to look for."},"page":{"type":"integer"}},"required":["q"]}}}"#,
-        r#""description":"What others see.""#,
-    ] {
-        assert!(document.contains(part), "{part} is not in {document}");
-    }
-    assert!(!document.contains("securitySchemes"));
+    assert_eq!(rename.caller, Some("header"));
+    assert_eq!(rename.body, rename.answer);
+    let reference = Value::Object(vec![("$ref".to_string(), Value::String("#/components/schemas/Task".to_string()))]);
+    assert_eq!(rename.body, Some(reference));
+    let find = |id: &str| api.operations().iter().find(|operation| operation.id() == id).unwrap();
+    assert_eq!(find("getHealth").summary, "Whether the process answers");
+    let shown = |schema: &Value| json::to_string(schema).unwrap();
+    let path: Vec<_> = find("getListsList").path_values().into_iter().map(|(name, schema)| (name, shown(&schema))).collect();
+    assert_eq!(path, [("list", r#"{"type":"integer"}"#.to_string())]);
+    let values = |all: &[Parameter]| -> Vec<(&'static str, bool, String, String)> {
+        all.iter().map(|one| (one.name, one.required, one.summary.clone(), shown(&one.schema))).collect()
+    };
+    let search = [
+        ("q", true, "Words to look for.".to_string(), r#"{"type":"string"}"#.to_string()),
+        ("page", false, String::new(), r#"{"type":"integer"}"#.to_string()),
+    ];
+    assert_eq!(values(&find("getSearch").query), search);
+    assert_eq!(values(&find("postSubscribe").form), search);
+    let types = shown(&Value::Object(api.types().to_map()));
+    assert!(types.contains(r#""description":"What others see.""#), "{types}");
 }
 
-/// Every route but the public one needs the key.
-struct Keyed;
+/// Headers that a check asks for.
+struct Headed;
 
-fn check_key(_app: &Keyed, call: &mut Call) -> Option<Response> {
-    let keys = ["secret".to_string()];
+fn ask_for_headers(_app: &Headed, call: &mut Call) -> Option<Response> {
     call.always("X-Seen", "1");
     call.always("x-seen", "2");
     call.always("X-Mine", "framework");
-    if !bearer_token(call.request()).is_some_and(|token| token_allowed(token, &keys)) {
-        call.lock();
-    }
     None
 }
 
@@ -246,39 +248,26 @@ fn own() -> crate::With<&'static str> {
     with("ok").header("X-Mine", "handler")
 }
 
-service! { Keyed, keyed, check_key, {
-    GET "/health" public => health,
+routes! { Headed, [ask_for_headers] {
     GET "/own" public => own,
     GET "/report" public => report,
-    GET "/notes" => health,
 } }
 
 #[test]
-fn a_key_guards_everything_not_public() {
-    let known = [("Authorization", "Bearer secret")];
-    for (path, headers, status) in [
-        ("/health", &[][..], 200),
-        ("/notes", &[][..], 401),
-        ("//notes", &[][..], 401),
-        ("/missing", &[][..], 401),
-        ("/notes", &known[..], 200),
-        ("/missing", &known[..], 404),
-    ] {
-        let response = call(&Keyed, &request(Method::Get, path, headers, ""));
-        assert_eq!(response.status().as_u16(), status, "{path}");
-        assert_eq!(response.headers().get("x-seen"), Some("1"));
-    }
-    let own = call(&Keyed, &request(Method::Get, "/own", &[], ""));
+fn a_check_gives_every_answer_its_headers() {
+    let own = call(&Headed, &request(Method::Get, "/own", &[], ""));
     assert_eq!(own.headers().get("x-mine"), Some("handler"));
+    for path in ["/own", "/missing"] {
+        assert_eq!(call(&Headed, &request(Method::Get, path, &[], "")).headers().get("x-seen"), Some("1"));
+    }
     let wire = Wire::memory("");
     let sent = wire.writer().unwrap();
     let asked = request(Method::Get, "/report", &[("X-Request-Id", "caller-1")], "");
-    crate::Service::answer(&Keyed, &mut Call::over(asked, wire));
+    crate::Service::answer(&Headed, &mut Call::over(asked, wire));
     let sent = String::from_utf8(sent.written()).unwrap();
     for header in ["X-Seen: 1\r\n", "X-Mine: framework\r\n", "x-request-id: caller-1\r\n"] {
         assert!(sent.contains(header), "{header} is not in {sent}");
     }
-    assert!(json::to_string(&openapi(&api::<Keyed>(), "Test", "1")).unwrap().contains("securitySchemes"));
 }
 
 /// An app whose handlers name their caller, with checks of its own.
@@ -362,7 +351,7 @@ routes! { ErrorKind { GET "/" public => store } }
 
 #[test]
 fn an_error_from_storage_keeps_its_details_from_the_caller() {
-    for (kind, status) in [(ErrorKind::InvalidInput, 400), (ErrorKind::PermissionDenied, 500), (ErrorKind::Other, 500)] {
+    for (kind, status) in [(ErrorKind::InvalidInput, 400), (ErrorKind::TimedOut, 503), (ErrorKind::PermissionDenied, 500), (ErrorKind::Other, 500)] {
         let (got, body) = text(&call(&kind, &request(Method::Get, "/", &[], "")));
         assert_eq!(got, status);
         assert!(!body.contains("secret-name"), "{body}");

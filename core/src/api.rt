@@ -10,14 +10,12 @@ use crate::operation::Operation;
 pub struct Api {
     pub operations: Vec<Operation>,
     pub types: Types,
-    /// Every route that is not public needs a Bearer key.
-    pub keyed: bool,
 }
 
 impl Api {
     /// No routes yet.
     pub fn new() -> Api {
-        Api { operations: Vec::new(), types: Types::new(), keyed: false }
+        Api { operations: Vec::new(), types: Types::new() }
     }
 
     /// What every route takes and answers, in the order they were written.

@@ -14,9 +14,7 @@
 #![dialect(Rust)]
 #![never_panics]
 
-mod bearer;
 mod handler;
-mod openapi;
 mod refuse;
 mod remote;
 mod run;
@@ -29,9 +27,7 @@ pub use axum_core::{
     Cookies, Dict, Form, FromCaptures, FromField, FromForm, FromRequest, HttpError, IntoResponse, Json, JsonText, Moment,
     Mutex, MutexGuard, Operation, Parameter, Parts, Path, Query, State, Stream, Watched, With, REQUEST_ID_HEADER,
 };
-pub use bearer::{bearer_token, token_allowed};
 pub use handler::{found, Found, Handler, Ready, StartsWithCaller};
-pub use openapi::openapi;
 pub use refuse::{an_earlier_route_takes_its_requests, the_path_captures_too_little_for_its_handler};
 pub use remote::Remote;
 pub use run::{argument, exit, run, run_until, Stop};

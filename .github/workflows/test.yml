@@ -52,13 +52,6 @@ jobs:
           ref: ab7fb3fbcd331b2bd3a30626d734636e5113f364
           path: rattle-json
 
-      - name: Check out rattle-crypto
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: jtrefry/rattle-crypto
-          ref: d86ce146ec45eccf44c1b2dfda6bb67a035d1a3f
-          path: rattle-crypto
-
       - name: Install Bazelisk
         env:
           BAZELISK_SHA256: fd8fdff418a1758887520fa42da7e6ae39aefc788cf5e7f7bb8db6934d279fc4
@@ -83,7 +76,7 @@ jobs:
       - name: Lay out sibling clones
         run: |
           mv rattle-src ../rattle
-          for lib in base http json crypto; do mv "rattle-$lib" ../; done
+          for lib in base http json; do mv "rattle-$lib" ../; done
 
       - name: Test
         run: bazel test //... --test_output=errors

@@ -82,7 +82,7 @@ fn main() -> ExitCode {
 - Header and body sizes, the time to send a request, and the number of connections are capped. `ServeConfig` changes the caps.
 - Each request has an ID, in the `x-request-id` header and in the log.
 - `run` stops cleanly on `SIGINT` or `SIGTERM`: it finishes the requests it has. A program with threads of its own calls `Stop::on_signals` first in `main`, then `run_until`.
-- `axum::api::<App>()` lists the routes and their types, and `axum::openapi(&api, title, version)` makes an OpenAPI 3.1 document of them. Nothing lists the routes a second time.
+- `axum::api::<App>()` lists the routes and their types, for a document or a client made from them. Nothing lists the routes a second time. `rattle-tiny-api` has OpenAPI, and `rattle-typescript` a client.
 
 ## Handlers
 
@@ -150,7 +150,7 @@ fn refuse_banned(app: &App, call: &mut Call) -> Option<Response> {
 }
 ```
 
-The checks run in order, and the first refusal is the answer. A check can also call `call.lock()` to let only public routes answer, `call.hide_routes()` to give strangers `401` for a route that does not exist, or `call.always(name, value)` to add a header to every response. `call.peer()` is the address of whoever opened the connection, which is your proxy if you have one. Without a list, `refuse_cross_site` runs alone. Keep it in a list of your own, or another site's page can change things for a visitor who is signed in with a cookie.
+The checks run in order, and the first refusal is the answer. A check can also call `call.hide_routes()` to give strangers `401` for a route that does not exist, or `call.always(name, value)` to add a header to every response. `call.peer()` is the address of whoever opened the connection, which is your proxy if you have one. Without a list, `refuse_cross_site` runs alone. Keep it in a list of your own, or another site's page can change things for a visitor who is signed in with a cookie.
 
 ## Tests
 
@@ -164,7 +164,7 @@ An extractor that holds a `Path` sets `CAPTURES` to that one's number, so the bu
 
 ## For a framework
 
-`service!` is `routes!` with a choice of who may call a route that is not public (`signed_in`, or `keyed` for one key for the whole service). It takes the checks too. [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) are built on it. Keys are compared as SHA-256 digests in constant time with `token_allowed`.
+Wrap `routes!` in a macro of your own that puts your checks first, as [`rattle-web`](https://github.com/jtrefry/rattle-web) and [`rattle-tiny-api`](https://github.com/jtrefry/rattle-tiny-api) do. A kind of caller, such as whoever has a key, is a type that implements `Caller` and `FromRequest`.
 
 ## See it in a live game
 
@@ -181,12 +181,11 @@ git clone https://github.com/anthropics/rattle.git
 git clone https://github.com/jtrefry/rattle-base.git
 git clone https://github.com/jtrefry/rattle-http.git
 git clone https://github.com/jtrefry/rattle-json.git
-git clone https://github.com/jtrefry/rattle-crypto.git
 git clone https://github.com/jtrefry/rattle-axum.git
 git clone https://github.com/jtrefry/rattle-tiny-api.git
 ```
 
-`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_base` at `../rattle-base`, `rattle_http` at `../rattle-http`, `rattle_json` at `../rattle-json`, and `rattle_crypto` at `../rattle-crypto`.
+`MODULE.bazel` points `rattle` at `../rattle/rattle`, `rattle_base` at `../rattle-base`, `rattle_http` at `../rattle-http`, and `rattle_json` at `../rattle-json`.
 
 ## Build and test
 

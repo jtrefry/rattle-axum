@@ -98,6 +98,9 @@ impl From<std::io::Error> for HttpError {
             return HttpError::bad_request("the request has a value that cannot be used");
         }
         base::log(&crate::response::shown(&error));
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            return HttpError::unavailable("busy, try again");
+        }
         HttpError::internal("server error")
     }
 }
